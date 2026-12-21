@@ -1,5 +1,99 @@
 # Changelog
 
+## 3.0 (2026-12-20)
+
+**New name: VDP Studio** (was MD Background Tools), by RenRetroDev: the tools
+cover sprites and tiles too, not only backgrounds. The program is
+`VDP_Studio.exe`. The `Documents\MD Background Tools` folder of an older
+install is renamed to `Documents\VDP Studio` the first time (profile, res and
+logs kept).
+
+### Windows
+
+- **One look for every tool:** dark, with cards, one blue button for the main
+  action and light green or red status lines.
+- **Start screen:** four cards (Background, Regions, Sprite, Tile editor). The
+  console versions still run from the command line.
+- **Background window: Basic and Advanced.** The picture on the left (drop it
+  or click; size, colours and whether it scrolls), the settings on the right
+  and the results inside the window. **Basic** asks only for the palettes, the
+  look (Flat, Smooth dots, Pattern, Grid), the amount of dots, the tile limit
+  and shadow and highlight; a strip lists any Advanced setting still in use,
+  with a button that puts them back. **Advanced** has every control, in parts
+  that open and close. The window starts with a small sweep (2 and 4 palettes,
+  flat and smooth dots at 50%, the tile limit of the busiest screen). A click
+  on a result picks it for the export, a double click opens it full size; the
+  HTML gallery is still a button away.
+- **Tile editor:** Open and Save at the top right, with the name of the file
+  beside the title; it opens the front image of an export with two planes,
+  with the palettes of the back one.
+
+### New tool: Regions
+
+- Mark parts of a picture (the sky, the ground, a building) and give each one
+  its own dither, dot strength, solid vs dots, shadow and second plane rule.
+  Brush, rectangle, "Same colour" (one click takes the touching tiles of a
+  similar colour), eraser, undo, up to 8 regions. The marks are saved next to
+  the image (`<image>.regions.json`).
+- The Sweep uses the regions of the image by itself (**Regions** field and a
+  **Mark regions…** button). The marked tiles follow their recipe, the rest
+  follows the sweep; the marks follow the resize, padding and split, and the
+  sweep keeps a copy so exports match the gallery. `--regions`.
+
+### Conversion
+
+- **Better palette search.** On top of the first palettes it tries a split
+  start, swaps the colour or palette that is left over for half of what errs
+  most, fits the colours to the dots (least squares on what the eye mixes) and
+  orders the palettes so the same index looks alike. By the error the gallery
+  shows it is never worse than the search of 2.1; it is slower. Sweeps made
+  before keep their search, so they export as they were drawn. The Sprite tool
+  keeps its own one-palette search.
+- **Fine palette search**, a checkbox, off by default. Goes on from the usual
+  palettes colour by colour, across palettes, and keeps what brings the
+  picture closer; with dots it also tries stronger colours. Slower, same tile
+  cap. `--fine`.
+- **Second plane.** Two palettes on one tile: the picture goes out as two
+  images, a complete one for plane B and `name_front` for plane A, which draws
+  over it the pixels another palette does better. 0% is off; a list (`0, 50`)
+  makes one column each; needs 2 palettes or more. Cards show the tiles of
+  each plane, a typed tile cap counts both, and an automatic one never goes
+  over the video memory SGDK leaves free. The report has the C code for the
+  two planes. `--second 0,50`.
+- **Colour measure:** **Lab** and **RGB weights**, one column each. Lab is the
+  usual measure (the colour weight applies to it); each set of RGB weights
+  (`2-4-1; 3-6-1`, red-green-blue) measures colours as sRGB with those
+  weights, and only the ratio counts. `--rgb-weights` (empty = Lab only),
+  `--no-lab`.
+- **Dither strength in %**, 0 to 100, instead of clean / balanced / full:
+  0 = no dots, 25, 50 and 75 give the results of clean, balanced and full,
+  100 draws the most dots, and any value in between works. A list makes one
+  column each. The old names still read, so saved settings and sweeps keep
+  working. Result names carry the number (`p2_floyd_50_t786_normal`).
+- Six **pattern dithers**: `diagonal4`, `horizontal4`, `vertical4`,
+  `diagonal2`, `horizontal2`, `vertical2`. Each pixel picks 4 (or 2) colours
+  that mix to it and, dark to light, they fill a 2x2 cell (Bayer, rows or
+  columns; columns blend on a real Mega Drive's composite video).
+- **Max tiles `max`**: the tile limit of the busiest view alone, automatic
+  (blank still gives it and its 75%).
+- Fixed: after a change of colour weight or grey mode in the same session, a
+  shadow conversion could reuse the flat patches found under the old setting.
+
+### Test ROM
+
+- **Test ROM in BlastEm.** Exports the variant, builds a ROM that shows it
+  with SGDK (the C code of the report) and opens it in BlastEm; the pad pans a
+  bigger picture. The ROM stays in `export/<variant>/rom/`. Asks for the SGDK
+  and BlastEm folders the first time when they are not in the usual places.
+  Console: `export --rom`, `--blastem`, `--sgdk`. A picture whose tiles do not
+  all fit the video memory gets a ROM that loads them as the camera moves, up
+  to 16000 different tiles.
+
+### Experimental
+
+- **Enhance**, on hold and not on the start screen: gives simple 8-bit art
+  richer colours and volume. It runs with `--run enhance`.
+
 ## 2.1 (2026-11-26)
 
 - Sweep: **normal/shadow uniformity**. With shadow, one piece of the drawing

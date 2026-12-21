@@ -1,7 +1,7 @@
 # Third-party software
 
 The source code in `src/` is MIT-licensed (see `LICENSE`). The single-file
-`MD_Background_Tools.exe` also bundles the following third-party components,
+`VDP_Studio.exe` also bundles the following third-party components,
 each under its own license. Their full license texts ship with each project and
 can be read at the links below.
 

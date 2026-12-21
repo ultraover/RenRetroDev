@@ -375,7 +375,7 @@ class OptionsWindow(QWidget):
     def __init__(self, main):
         super().__init__(main, Qt.Tool)
         self.main = main
-        self.setWindowTitle("MD Background Tools · Background · Options")
+        self.setWindowTitle("VDP Studio · Background · Options")
         self.resize(400, 900)
         outer = QVBoxLayout(self)
         box = QWidget()
@@ -419,7 +419,7 @@ class OptionsWindow(QWidget):
         self.ck_clean.setToolTip(
             "With shadow: a flat dark area ringed by bright detail (a pit next to rock)\n"
             "goes normal on one solid colour, so its border shows no dotted halo.\n"
-            "Unchecked: keeps the shadow there (old way).")
+            "Unchecked: keeps the shadow there, with a dotted border.")
         self.ck_clean.setEnabled(False)
         self.cb_mode.currentTextChanged.connect(
             lambda t: self.ck_clean.setEnabled(t in ("shadow", "both")))
@@ -430,7 +430,7 @@ class OptionsWindow(QWidget):
             "With shadow: a flat shape with a sharp outline (a door in a dark wall)\n"
             "is never split between normal and shadow tiles, so its outline stays.\n"
             "Dark shapes go shadow even when the colour is a little less exact.\n"
-            "Unchecked: each tile picks on its own (old way).")
+            "Unchecked: each tile picks normal or shadow on its own.")
         self.ck_contour.setEnabled(False)
         self.cb_mode.currentTextChanged.connect(
             lambda t: self.ck_contour.setEnabled(t in ("shadow", "both")))
@@ -454,9 +454,12 @@ class OptionsWindow(QWidget):
                                  "give 2N-1 tones (ladder palettes, grey mode).",
                                  Qt.ToolTipRole)
         f.addRow("Type", self.cb_dith)
-        self.cb_dst = QComboBox()
-        self.cb_dst.addItems(list(md.DITHER_STRENGTHS))
-        self.cb_dst.setCurrentText(md.DITHER_DEFAULT)
+        self.cb_dst = QSpinBox()
+        self.cb_dst.setRange(0, 100)
+        self.cb_dst.setSingleStep(5)
+        self.cb_dst.setSuffix(" %")
+        self.cb_dst.setValue(int(round(md.strength_pct(md.DITHER_DEFAULT))))
+        self.cb_dst.setToolTip("Dither strength: 0 = no dots, 50 = medium, 100 = most dots")
         self.cb_dst.setEnabled(False)
         self.cb_dith.currentTextChanged.connect(lambda t: self.cb_dst.setEnabled(t != "none"))
         f.addRow("Strength", self.cb_dst)
@@ -627,7 +630,7 @@ class OptionsWindow(QWidget):
             "mode": self.cb_mode.currentText(),
             "transparency": True,
             "dithering": self.cb_dith.currentText(),
-            "dither_strength": self.cb_dst.currentText(),
+            "dither_strength": str(self.cb_dst.value()),
             "scroll": self.ck_scroll.isChecked(),
             "resize": self.rs.value(),
             "resize_method": self.rs.method(),
@@ -655,7 +658,7 @@ class OptionsWindow(QWidget):
 class CompareWindow(QMainWindow):
     def __init__(self, initial=None):
         super().__init__()
-        self.setWindowTitle("MD Background Tools · Background · Compare")
+        self.setWindowTitle("VDP Studio · Background · Compare")
         self.resize(1600, 960)
         self.setAcceptDrops(True)
         self.source = None
@@ -977,7 +980,7 @@ class CompareWindow(QMainWindow):
         self.images = [rgb, None, None, None, None]
         self.tile_pals = [None] * 5
         o.rs.set_source_size(rgb.shape[1], rgb.shape[0])
-        self.setWindowTitle(f"MD Background Tools · Background · {os.path.basename(path)}")
+        self.setWindowTitle(f"VDP Studio · Background · {os.path.basename(path)}")
         o.lb_pre.setText("measuring colors and tiles…")
         self.refresh()
         self.fit()

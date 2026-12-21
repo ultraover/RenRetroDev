@@ -17,19 +17,20 @@ from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
-    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import md_sprite as ms  # noqa: E402
+from ui_style import BAD, GOOD, TOOL_STYLE  # noqa: E402
 import numpy as np  # noqa: E402
 
 md = ms.md
 DITHERS = md.DITHERS
 DITHERS_ON = ("none", "ordered2", "ordered4")
-STRENGTHS = ("clean", "balanced", "full")
+STRENGTHS_DEFAULT = "50"
 DITHER_TIPS = {
     "none": "Solid colours only: no dots, no flicker.",
     "ordered2": "Bayer 2x2 held at 50%: a fine checkerboard between neighbour colours. "
@@ -79,16 +80,28 @@ class _Worker(QThread):
 class SpriteWindow(QWidget):
     def __init__(self, source=""):
         super().__init__()
-        self.setWindowTitle("MD Background Tools · Sprite")
+        self.setWindowTitle("VDP Studio · Sprite")
         self.resize(1040, 900)
         self.setAcceptDrops(True)
         self.worker = None
         self.run_dir = ""
         self.res_dir = None
         self.export_dir = ""
+        self.setStyleSheet(TOOL_STYLE)
         root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(8)
+        title = QLabel("Sprite converter")
+        title.setObjectName("title")
+        root.addWidget(title)
 
         # ---- frames
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(6)
+        root.addWidget(card)
         r = QHBoxLayout()
         r.addWidget(QLabel("Frames:"))
         self.ed_source = QLineEdit()
@@ -103,11 +116,12 @@ class SpriteWindow(QWidget):
         b = QPushButton("Files…")
         b.clicked.connect(self.browse_files)
         r.addWidget(b)
-        root.addLayout(r)
+        cl.addLayout(r)
         self.lb_frames = QLabel("Each animation is one row of the sheet: walk_01, walk_02... "
                                 "-> walk; jump1, jump2... -> jump.")
         self.lb_frames.setWordWrap(True)
-        root.addWidget(self.lb_frames)
+        self.lb_frames.setObjectName("hint")
+        cl.addWidget(self.lb_frames)
         r = QHBoxLayout()
         r.addWidget(QLabel("Output folder:"))
         self.ed_out = QLineEdit()
@@ -119,7 +133,7 @@ class SpriteWindow(QWidget):
         self.ed_name.setPlaceholderText("blank = first animation")
         self.ed_name.setToolTip("Name of the files and of the symbol in the C code.")
         r.addWidget(self.ed_name, 1)
-        root.addLayout(r)
+        cl.addLayout(r)
 
         top = QHBoxLayout()
         # ---- frame size
@@ -249,7 +263,8 @@ class SpriteWindow(QWidget):
         self.ed_pal.setAcceptDrops(False)
         pr.addWidget(self.ed_pal, 1)
         b = QPushButton("…")
-        b.setFixedWidth(28)
+        b.setObjectName("tool")
+        b.setFixedWidth(32)
         b.clicked.connect(self.browse_pal)
         pr.addWidget(b)
         f.addLayout(pr, 0, 1)
@@ -278,12 +293,11 @@ class SpriteWindow(QWidget):
         self.lb_output = QLabel("Output: drop the frames to see the frame size and its "
                                 "hardware sprites.")
         self.lb_output.setWordWrap(True)
-        self.lb_output.setStyleSheet("color:#2a7a2a;font-weight:bold")
+        self.lb_output.setStyleSheet(f"color:{GOOD};font-weight:bold")
         self.lb_output.setToolTip(
             "Mega Drive: a hardware sprite is 1 to 4 tiles a side (8 to 32 px). The\n"
             "frame is cut into the fewest pieces (an estimate: rescomp cuts with its own\n"
             "optimiser). rescomp takes 16 hardware sprites per frame at most.")
-        root.addWidget(self.lb_output)
         self._plan_timer = QTimer(self)
         self._plan_timer.setSingleShot(True)
         self._plan_timer.setInterval(450)
@@ -311,12 +325,17 @@ class SpriteWindow(QWidget):
         axes.addWidget(g, 1)
         g = QGroupBox("Dither strength")
         gl = QVBoxLayout(g)
-        self.cb_strengths = {}
-        for s in STRENGTHS:
-            cb = QCheckBox(s)
-            cb.setChecked(s == "balanced")
-            gl.addWidget(cb)
-            self.cb_strengths[s] = cb
+        self.ed_strengths = QLineEdit(STRENGTHS_DEFAULT)
+        self.ed_strengths.setMaximumWidth(120)
+        self.ed_strengths.setPlaceholderText("50 or 25, 50, 75")
+        self.ed_strengths.setToolTip("Percentages, 0 to 100, one result each (25, 50, 75).\n"
+                                     "0 = no dots; 50 = medium; 100 = most dots.")
+        gl.addWidget(QLabel("%, a list:"))
+        gl.addWidget(self.ed_strengths)
+        hint = QLabel("0 = no dots\n25 = few dots\n50 = medium\n75 = many dots\n"
+                      "100 = most dots")
+        hint.setObjectName("hint")
+        gl.addWidget(hint)
         axes.addWidget(g)
         g = QGroupBox("Colour")
         gl = QGridLayout(g)
@@ -351,17 +370,23 @@ class SpriteWindow(QWidget):
         axes.addWidget(g)
         root.addLayout(axes)
 
-        br = QHBoxLayout()
-        self.bt_run = QPushButton("Convert")
-        self.bt_run.setDefault(True)
-        self.bt_run.clicked.connect(self.convert)
-        br.addWidget(self.bt_run)
+        # ---- footer: what comes out, and the button that makes it
+        foot = QFrame()
+        foot.setObjectName("foot")
+        br = QHBoxLayout(foot)
+        br.setContentsMargins(12, 8, 12, 8)
+        br.addWidget(self.lb_output, 1)
         self.bt_open = QPushButton("Open gallery")
         self.bt_open.setEnabled(False)
         self.bt_open.clicked.connect(self.open_gallery)
         br.addWidget(self.bt_open)
-        br.addStretch(1)
-        root.addLayout(br)
+        self.bt_run = QPushButton("Convert")
+        self.bt_run.setObjectName("primary")
+        self.bt_run.setDefault(True)
+        self.bt_run.setCursor(Qt.PointingHandCursor)
+        self.bt_run.clicked.connect(self.convert)
+        br.addWidget(self.bt_run)
+        root.addWidget(foot)
 
         # ---- export
         g = QGroupBox("Export one variant for SGDK (sprite sheet .png, .pal, .res, report)")
@@ -404,7 +429,7 @@ class SpriteWindow(QWidget):
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setStyleSheet("font-family:Consolas,monospace")
+        self.log.setObjectName("log")
         root.addWidget(self.log, 1)
         if source:
             self.ed_source.setText(source)
@@ -466,14 +491,14 @@ class SpriteWindow(QWidget):
                 self.sp_alpha.value(), self.sp_tol.value(), self.sp_edge.value())
             over = "over " + str(ms.HW_PER_FRAME) in txt or "WARNING" in txt
             self.lb_output.setStyleSheet("color:%s;font-weight:bold"
-                                         % ("#c33" if over or "crop cuts" in txt
-                                            else "#2a7a2a"))
+                                         % (BAD if over or "crop cuts" in txt
+                                            else GOOD))
             self.lb_output.setText("Output: " + txt.replace("output frame ", "frame "))
         except SystemExit as exc:
-            self.lb_output.setStyleSheet("color:#c33;font-weight:bold")
+            self.lb_output.setStyleSheet(f"color:{BAD};font-weight:bold")
             self.lb_output.setText(f"Output: {exc}")
         except Exception as exc:          # a frame that cannot be read, etc.
-            self.lb_output.setStyleSheet("color:#c33;font-weight:bold")
+            self.lb_output.setStyleSheet(f"color:{BAD};font-weight:bold")
             self.lb_output.setText(f"Output: could not read the frames ({exc})")
         finally:
             QApplication.restoreOverrideCursor()
@@ -540,9 +565,9 @@ class SpriteWindow(QWidget):
     def args(self):
         src = self.ed_source.text().strip()
         diths = [d for d, cb in self.cb_dithers.items() if cb.isChecked()]
-        strengths = [s for s, cb in self.cb_strengths.items() if cb.isChecked()]
-        if not diths or not strengths:
-            raise SystemExit("tick at least one dithering and one strength")
+        strengths = ms.md.parse_strengths(self.ed_strengths.text(), "dither strength")
+        if not diths:
+            raise SystemExit("tick at least one dithering")
         out = self.ed_out.text().strip() or None
         if out is None:
             first = src.split(";")[0]
@@ -652,6 +677,7 @@ def main():
     ap.add_argument("source", nargs="?", default="")
     a = ap.parse_args()
     app = QApplication([sys.argv[0]])
+    app.setStyle("Fusion")
     w = SpriteWindow(a.source)
     w.show()
     return app.exec()

@@ -79,6 +79,7 @@ Conventions
   The number is the choice; the letter is the recipe.
 """
 import argparse
+import base64
 import glob
 import json
 import os
@@ -88,6 +89,7 @@ import shutil
 import sys
 import time
 import traceback
+import zlib
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -104,22 +106,30 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from md_color import MD_GRID_RGB  # noqa: E402
 from md_color import rgb_to_lab as true_lab  # noqa: E402
 
-APP_NAME = "MD Background Tools"
+APP_NAME = "VDP Studio"
+APP_NAME_BEFORE = "MD Background Tools"   # the folder of older installs
 
 
 def _user_root():
     """Folder for profile.json, the default res/ folder and error logs.
 
     A frozen .exe that already has a profile.json beside it keeps using that
-    folder (older installs). Otherwise it is Documents/MD Background Tools, a
-    place every user can write to and find (the .exe may sit in a read-only
-    or downloads folder)."""
+    folder (older installs). Otherwise it is Documents/VDP Studio, a place
+    every user can write to and find (the .exe may sit in a read-only or
+    downloads folder); a Documents/MD Background Tools of an older install is
+    renamed to it once (or kept, when it cannot be)."""
     exe_dir = os.path.dirname(os.path.abspath(sys.executable))
     if os.path.exists(os.path.join(exe_dir, "profile.json")):
         return exe_dir
     docs = os.path.join(os.path.expanduser("~"), "Documents")
     base = docs if os.path.isdir(docs) else os.path.expanduser("~")
     path = os.path.join(base, APP_NAME)
+    before = os.path.join(base, APP_NAME_BEFORE)
+    if not os.path.exists(path) and os.path.isdir(before):
+        try:
+            os.rename(before, path)
+        except OSError:
+            return before
     try:
         os.makedirs(path, exist_ok=True)
         return path
@@ -205,6 +215,74 @@ def grey_value(rgb):
     return a @ GREY_FORMULA
 
 
+# Test build: the measure of a tiled palette quantizer found online. Plain
+# sRGB values weighted 2, 4, 1 (red, green, blue): green, nearly the
+# lightness, counts most, yet a shift between red and green still costs a lot
+# (Lab with a low colour weight lets a brown roof turn olive). Scaled so that
+# near colours lie about as far apart as in Lab, the thresholds of the tool
+# keep their size. The weights can be set ("rgb:3-6-1"): only their ratio
+# counts (2-4-1 and 4-8-2 are the same measure), and the scale keeps the sum
+# of the 2-4-1 weights, so the thresholds stay put. Only the extra columns of
+# the test build use it; the numbers in the gallery are always measured the
+# usual way.
+COLOR_SPACE = "lab"
+RGB241_W = np.sqrt(np.array([2.0, 4.0, 1.0]))
+RGB241_K = 0.2         # measured: Lab / this measure is 0.19 for near colours, 0.31 overall
+RGB_SCALE = RGB241_W * RGB241_K   # per channel, for the weights in use
+ONLINE_WEIGHTS = (2.0, 4.0, 1.0)
+
+
+def parse_rgb_weights(text):
+    """'2-4-1' (also 2/4/1, 2:4:1 or 2 4 1) -> (2.0, 4.0, 1.0); every weight > 0."""
+    t = str(text).strip().lower()
+    if t.startswith("rgb:"):
+        t = t[4:]
+    for sep in ("/", ":", " ", "x"):
+        t = t.replace(sep, "-")
+    parts = [q for q in t.split("-") if q != ""]
+    try:
+        w = tuple(float(q.replace(",", ".")) for q in parts)
+    except ValueError:
+        w = ()
+    if len(w) != 3 or not all(np.isfinite(w)) or min(w) <= 0:
+        raise SystemExit(f"RGB weights {text!r}: give three numbers above 0, red-green-blue, "
+                         f"as 2-4-1")
+    return w
+
+
+def rgb_weights_text(w):
+    return "-".join(f"{float(v):g}" for v in w)
+
+
+def measure_name(space):
+    """The one spelling of a colour measure: 'lab' or 'rgb:R-G-B'."""
+    space = (space or "lab").strip().lower()
+    if space == "lab":
+        return "lab"
+    if space == "rgb241":
+        return "rgb:" + rgb_weights_text(ONLINE_WEIGHTS)
+    return "rgb:" + rgb_weights_text(parse_rgb_weights(space))
+
+
+def set_color_space(space):
+    """"lab" (the tool), "rgb:R-G-B" (sRGB with these weights) or "rgb241"
+    (rgb:2-4-1)."""
+    global COLOR_SPACE, RGB_SCALE
+    space = measure_name(space)
+    if space != COLOR_SPACE:
+        if space != "lab":
+            w = np.array(parse_rgb_weights(space))
+            # w * (7 / sum): exactly the 2-4-1 scale for 2-4-1 itself
+            RGB_SCALE = np.sqrt(w * (sum(ONLINE_WEIGHTS) / w.sum())) * RGB241_K
+        COLOR_SPACE = space
+        _measure_changed()
+    return COLOR_SPACE
+
+
+def color_space():
+    return COLOR_SPACE
+
+
 def rgb_to_lab(rgb):
     """Lab as the conversion measures it (see above)."""
     if GREY_MODE:
@@ -212,6 +290,8 @@ def rgb_to_lab(rgb):
         lab = true_lab(np.stack([y, y, y], axis=-1))
         lab[..., 1:] = 0.0
         return lab
+    if COLOR_SPACE != "lab":
+        return np.asarray(rgb, np.float64) * RGB_SCALE
     lab = true_lab(rgb)
     if COLOR_WEIGHT != 1.0:
         lab[..., 1:] *= COLOR_WEIGHT
@@ -333,8 +413,10 @@ BLUE16 = _blue_noise_matrix(16)
 
 MODES = ("normal", "shadow", "highlight", "both")
 DITHERS = ("none", "ordered2", "ordered4", "ordered8", "floyd", "atkinson", "stucki",
-           "halftone", "bluenoise", "riemersma")
+           "halftone", "bluenoise", "riemersma",
+           "diagonal4", "horizontal4", "vertical4", "diagonal2", "horizontal2", "vertical2")
 # ordered2: Bayer 2x2 held at 50% - see _checker_mix. N colours give 2N-1 tones.
+# diagonal/horizontal/vertical 2 and 4: pattern dithers - see _pattern_mix.
 
 # Fixed slot order: the number never moves, the letter is the recipe.
 LETTERS = "ABCD"
@@ -346,6 +428,8 @@ LETTERS = "ABCD"
 def lab_to_rgb(lab):
     """RGB of a Lab point given in the measure of rgb_to_lab()."""
     lab = np.asarray(lab, dtype=np.float64)
+    if COLOR_SPACE != "lab" and not GREY_MODE:
+        return np.clip(lab / RGB_SCALE + 0.5, 0, 255).astype(np.uint8)
     L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
     if GREY_MODE or COLOR_WEIGHT == 0.0:
         a, b = np.zeros_like(a), np.zeros_like(b)
@@ -932,21 +1016,77 @@ MIX_CEILING = 0.45    # ... and above this even a far pair blends
 DITHER_FLOOR = 6.0    # dE a solid color may cost before a mix is worth it
 FEW_PAIRS = 10        # candidate pairs tried per pixel before falling back
 
+# Dither strength is a percentage, 0 to 100. 0 = no dots (each pixel takes
+# the nearest colour); 25, 50 and 75 are the old presets clean, balanced and
+# full, exactly; 100 goes further than full. Every setting of every dither is
+# interpolated between those marks (see the curves next to each dither). The
+# names still read, so old settings, sweeps and region files keep working.
+DITHER_PRESETS = {"clean": 25.0, "balanced": 50.0, "full": 75.0}
+DITHER_STRENGTHS = DITHER_PRESETS      # the old name of the presets
+DITHER_DEFAULT = "50"
+STRENGTH_MARKS = (25.0, 50.0, 75.0, 100.0)
+
+
+def strength_pct(s):
+    """A dither strength (a percentage, or clean/balanced/full) as 0..100."""
+    if s is None:
+        return DITHER_PRESETS["balanced"]
+    if isinstance(s, (int, float, np.integer, np.floating)):
+        v = float(s)
+    else:
+        t = str(s).strip().lower().rstrip("%").strip()
+        if t in DITHER_PRESETS:
+            return DITHER_PRESETS[t]
+        try:
+            v = float(t.replace(",", "."))
+        except ValueError:
+            v = float("nan")
+    if not np.isfinite(v) or not 0.0 <= v <= 100.0:
+        raise SystemExit(f"dither strength {s!r}: give a percentage from 0 (no dots) to "
+                         f"100 (50 = medium)")
+    return v
+
+
+def strength_text(s):
+    """The one spelling of a strength: '50', '62.5'."""
+    return f"{strength_pct(s):g}"
+
+
+def parse_strengths(text, name="--dither-strength"):
+    """'25, 50, 75' (or clean,balanced,full) -> ['25', '50', '75']."""
+    vals = [v.strip() for v in str(text if text is not None else "").replace(";", ",").split(",")
+            if v.strip()]
+    if not vals:
+        raise SystemExit(f"{name}: empty list (give percentages from 0 to 100, as 25, 50, 75)")
+    out = []
+    for v in vals:
+        t = strength_text(v)
+        if t not in out:
+            out.append(t)
+    return out
+
+
+def _curve(strength, marks, at=STRENGTH_MARKS):
+    """A setting at this strength, straight lines between the marks."""
+    return float(np.interp(strength_pct(strength), at, marks))
+
+
 # How fast the required coverage grows with the pair distance. Two colors far
 # apart need both well represented to read as a tone; two close ones blend even
-# at 10%. "full" keeps the old flat floor and squeezes out every bit of colour,
-# "clean" asks for more coverage and leaves flat areas clean.
-DITHER_STRENGTHS = {"clean": (None, 10.0),
-                    "balanced": (130.0, 8.0),
-                    "full": (None, DITHER_FLOOR)}
-DITHER_DEFAULT = "balanced"
+# at 10%. The old "full" (75%) keeps the flat floor and squeezes out every bit
+# of colour, "clean" (25%) asks for more coverage and leaves flat areas clean.
+# Below 25% the floor and the grain cost grow until 0% draws no dots; above
+# 75% they shrink and lone specks are allowed (one dot in 16 at 100%).
+ORDERED_SEP_INV = (0.0, 1.0 / 130.0, 0.0, 0.0)   # 1/distance where coverage tops out
+ORDERED_FLOOR = (10.0, 8.0, DITHER_FLOOR, 4.0)   # dE a solid colour may cost first
+SPECK_FLOOR_100 = 1.0 / 16.0                      # the speck floor at 100%
 
 # v2.15: weight of the grain of an ordered pattern against its mix error
 # (ordered4/8, halftone, bluenoise). 0 is the v2.14 behaviour; 1 would never
 # dither (the grain plus the mix error is the mean error of the pixels, never
 # below the solid colour). Tested on a city background: 0.15.
 GRAIN_COST = 0.15
-GRAIN_STRENGTH = {"clean": 2.0, "balanced": 1.0, "full": 0.6}
+GRAIN_STRENGTH = (2.0, 1.0, 0.6, 0.3)    # at 25, 50, 75, 100%
 
 # v2.16: the ordered dithers mix only NEIGHBOUR colours (Gabriel graph: no
 # other palette colour inside the sphere whose diameter is the pair). A pair
@@ -990,10 +1130,14 @@ def _ordered_mix(lab, lab_pal, shape, n, strength=DITHER_DEFAULT, matrix=None):
     target is the 3x3 mean where the source is smooth (ORDERED_SMOOTH), so
     the pattern stays whole instead of turning into noise.
     """
-    sep_ref, floor = DITHER_STRENGTHS.get(strength, DITHER_STRENGTHS[DITHER_DEFAULT])
+    pct = strength_pct(strength)
+    low = max(min(1.0, pct / 25.0), 1e-9)   # below 25%: on the way to no dots
+    sep_inv = _curve(pct, ORDERED_SEP_INV)
+    sep_ref = None if sep_inv <= 0 else 1.0 / sep_inv
+    speck = float(np.interp(pct, (75.0, 100.0), (SPECK_FLOOR, SPECK_FLOOR_100)))
     sf = _solid_factor()                 # v2.16: dots vs solid (see SOLID_PREF)
-    grain = GRAIN_COST * GRAIN_STRENGTH.get(strength, 1.0) * sf
-    floor = floor * np.sqrt(sf)
+    grain = GRAIN_COST * (_curve(pct, GRAIN_STRENGTH) / low) * sf
+    floor = (_curve(pct, ORDERED_FLOOR) / low) * np.sqrt(sf)
     lab_pal = np.asarray(lab_pal, np.float64)
     k = len(lab_pal)
     ii, jj = np.triu_indices(k, 1)
@@ -1019,9 +1163,9 @@ def _ordered_mix(lab, lab_pal, shape, n, strength=DITHER_DEFAULT, matrix=None):
     keep = uu > 1e-9
     ii, jj, u, b, uu = ii[keep], jj[keep], u[keep], b[keep], uu[keep]
     if sep_ref is None:
-        need = np.full(len(ii), SPECK_FLOOR)
+        need = np.full(len(ii), speck)
     else:
-        need = np.clip(np.sqrt(uu) / sep_ref, SPECK_FLOOR, MIX_CEILING)
+        need = np.clip(np.sqrt(uu) / sep_ref, speck, MIX_CEILING)
     bb = (b * b).sum(1)
     bu = (b * u).sum(1)
     bayer = matrix if matrix is not None else (BAYER4 if n == 4 else BAYER8)
@@ -1068,8 +1212,16 @@ def _ordered_mix(lab, lab_pal, shape, n, strength=DITHER_DEFAULT, matrix=None):
     return idx.reshape(shape), err.reshape(shape)
 
 
-# ordered2: how much closer (dE) the 50% mix must be than the solid colour
-CHECKER_MARGIN = {"clean": 2.0, "balanced": 1.0, "full": 0.0}
+# ordered2: how much closer (dE) the 50% mix must be than the solid colour,
+# at 25, 50, 75 and 100% (below 25% it grows until 0% never mixes)
+CHECKER_MARGIN = (2.0, 1.0, 0.0, -1.0)
+
+
+def _checker_margin(strength):
+    pct = strength_pct(strength)
+    if pct < 25.0:
+        return CHECKER_MARGIN[0] * 25.0 / max(pct, 1e-9)
+    return _curve(pct, CHECKER_MARGIN)
 
 
 def _checker_mix(lab, lab_pal, shape, strength=DITHER_DEFAULT):
@@ -1085,10 +1237,15 @@ def _checker_mix(lab, lab_pal, shape, strength=DITHER_DEFAULT):
     and grey mode); strength sets how much closer the mix must be than the
     solid colour before the checker is used (CHECKER_MARGIN).
     """
-    margin = CHECKER_MARGIN.get(strength, CHECKER_MARGIN[DITHER_DEFAULT])
+    margin = _checker_margin(strength)
     margin += SOLID_SPAN * (SOLID_PREF - 0.5)     # v2.16: dots vs solid
     lab_pal = np.asarray(lab_pal, np.float64)
-    order = np.lexsort((lab_pal[:, 2], lab_pal[:, 1], lab_pal[:, 0]))
+    key = lab_pal
+    if COLOR_SPACE != "lab" and not GREY_MODE:
+        # the online measure's first number is red, not lightness: order the
+        # ladder by the colours' real L*, a*, b*
+        key = true_lab(lab_to_rgb(lab_pal).astype(np.float64))
+    order = np.lexsort((key[:, 2], key[:, 1], key[:, 0]))
     ii, jj = order[:-1], order[1:]              # ii darker, jj lighter
     keep = ((lab_pal[ii] - lab_pal[jj]) ** 2).sum(1) > 1e-9
     ii, jj = ii[keep], jj[keep]
@@ -1119,6 +1276,64 @@ def _checker_mix(lab, lab_pal, shape, strength=DITHER_DEFAULT):
     return idx.reshape(shape), err.reshape(shape)
 
 
+# Pattern dithers (as in the tiled palette quantizer by rilden). Each pixel
+# picks N colours one after another: the first is the colour nearest to the
+# pixel, each next one the colour nearest to the pixel plus a share (the
+# weight) of the error the colours so far leave, added in linear light, so
+# the N together mix to the pixel as the eye (and the TV) sees it. The N are
+# sorted dark to light and the 2x2 cell below says which one each pixel shows:
+# diagonal = Bayer 2x2, horizontal = lines along x, vertical = lines along y
+# (columns: the composite video of a real Mega Drive blends them). 4 = four
+# picks, five tones between two colours; 2 = two picks, a plain 50% mix.
+PATTERN_CELLS = {
+    "diagonal4": ((0, 3), (2, 1)), "horizontal4": ((0, 1), (3, 2)),
+    "vertical4": ((0, 3), (1, 2)), "diagonal2": ((0, 1), (1, 0)),
+    "horizontal2": ((0, 0), (1, 1)), "vertical2": ((0, 1), (0, 1)),
+}
+PATTERN_WEIGHT = (0.0, 0.35, 0.5, 0.75, 1.0)   # at 0, 25, 50, 75, 100%; 50% = the site's default
+PATTERN_LUMA = np.array([0.299, 0.587, 0.114])
+
+
+def _pattern_weight(strength):
+    w = _curve(strength, PATTERN_WEIGHT, (0.0,) + STRENGTH_MARKS)
+    # dots vs solid (see SOLID_PREF): less error carried when solid is preferred
+    return float(min(1.0, w / np.sqrt(_solid_factor())))
+
+
+def _pattern_mix(lab, lab_pal, shape, mode, strength=DITHER_DEFAULT):
+    """diagonal/horizontal/vertical 2 and 4: see PATTERN_CELLS."""
+    cell = np.asarray(PATTERN_CELLS[mode])
+    n = 4 if mode.endswith("4") else 2
+    w = _pattern_weight(strength)
+    lab = np.asarray(lab, np.float64)
+    lab_pal = np.asarray(lab_pal, np.float64)
+    pal_lin = _srgb_to_linear(lab_to_rgb(lab_pal).astype(np.float64))
+    pal_luma = pal_lin @ PATTERN_LUMA
+    h, wd = shape
+    pos = cell[np.arange(h)[:, None] % 2, np.arange(wd)[None, :] % 2].reshape(-1)
+    total = lab.shape[0]
+    idx = np.empty(total, np.uint8)
+    err_out = np.empty(total)
+    for s in range(0, total, 16384):
+        e = min(total, s + 16384)
+        src = lab[s:e]
+        lin = _srgb_to_linear(lab_to_rgb(src).astype(np.float64))
+        err = np.zeros_like(lin)
+        cand = np.empty((e - s, n), np.int64)
+        for k in range(n):
+            c = np.clip(lin + w * err, 0.0, 1.0)
+            j = dists(rgb_to_lab(_linear_to_srgb(c)), lab_pal).argmin(1)
+            cand[:, k] = j
+            err += lin - pal_lin[j]
+        order = np.argsort(pal_luma[cand], axis=1, kind="stable")
+        rows = np.arange(e - s)
+        idx[s:e] = cand[rows, order[rows, pos[s:e]]]
+        # the error the eye is left with: the N picks mixed in linear light
+        mix = rgb_to_lab(_linear_to_srgb(pal_lin[cand].mean(1)))
+        err_out[s:e] = np.sqrt(((mix - src) ** 2).sum(1))
+    return idx.reshape(shape), err_out.reshape(shape)
+
+
 ATKINSON_KERNEL = (
     (1, 0, 1 / 8), (2, 0, 1 / 8),
     (-1, 1, 1 / 8), (0, 1, 1 / 8), (1, 1, 1 / 8),
@@ -1134,10 +1349,15 @@ STUCKI_KERNEL = (
 )
 
 
+# share of the error the diffusions spread, at 0, 25, 50, 75 and 100%: above
+# 1 (100%) they overshoot a little, more dots than the old full
+DIFFUSION_SHARE = (0.0, 0.65, 0.85, 1.0, 1.15)
+
+
 def _diffusion_strength(strength):
-    s = {"clean": 0.65, "balanced": 0.85, "full": 1.0}.get(strength, 0.85)
+    s = _curve(strength, DIFFUSION_SHARE, (0.0,) + STRENGTH_MARKS)
     # v2.16: dots vs solid (see SOLID_PREF): half the spread at 1, double at 0
-    return float(min(1.0, s / np.sqrt(_solid_factor())))
+    return float(min(max(1.0, s), s / np.sqrt(_solid_factor())))
 
 
 FLOYD_KERNEL = ((1, 0, 7 / 16), (-1, 1, 3 / 16), (0, 1, 5 / 16), (1, 1, 1 / 16))
@@ -1315,6 +1535,8 @@ def _dither_error(lab_flat, lab_pal, idx, shape):
 
 def _paint_lab_err(lab, lab_pal, shape, mode, strength=DITHER_DEFAULT):
     """Paint the pixels and return the error each one is left with."""
+    if mode != "none" and strength_pct(strength) <= 0.0:
+        mode = "none"                    # 0%: no dots
     dd = dists(lab, lab_pal)
     row = np.arange(len(dd))
     if mode == "none":
@@ -1330,6 +1552,8 @@ def _paint_lab_err(lab, lab_pal, shape, mode, strength=DITHER_DEFAULT):
         ordered = _ordered_mix(lab, lab_pal, shape, 4, strength, matrix=HALFTONE4)
     elif mode == "bluenoise":
         ordered = _ordered_mix(lab, lab_pal, shape, 16, strength, matrix=BLUE16)
+    elif mode in PATTERN_CELLS:
+        ordered = _pattern_mix(lab, lab_pal, shape, mode, strength)
     if ordered is not None:
         return ordered
     s = _diffusion_strength(strength)
@@ -2122,7 +2346,8 @@ def highlight_note(hs):
             f"({lim})")
 
 
-def vdp_effects(rgb, idx, tile_pal, pals, painted, mode, shadow_mask=None):
+def vdp_effects(rgb, idx, tile_pal, pals, painted, mode, shadow_mask=None, force=None,
+                rows=None):
     """Per tile: normal brightness, or let the VDP darken it (shadow).
 
     Shadow is free: it is the tile priority bit, and the S/H circuit halves the
@@ -2137,7 +2362,8 @@ def vdp_effects(rgb, idx, tile_pal, pals, painted, mode, shadow_mask=None):
     """
     h, w = rgb.shape[:2]
     nh, nw = h // 8, w // 8
-    rows = np.repeat(np.repeat(tile_pal, 8, 0), 8, 1)
+    if rows is None:        # v2.19: given when two planes make the picture
+        rows = np.repeat(np.repeat(tile_pal, 8, 0), 8, 1)
 
     # the tile picks by what the eye sees: compare 4x4 block averages, not the
     # single pixel, so dithering and a slightly darker tile are judged fairly
@@ -2157,7 +2383,7 @@ def vdp_effects(rgb, idx, tile_pal, pals, painted, mode, shadow_mask=None):
         escuro = np.asarray([shadow_palette(p) for p in pals], np.uint8)
         dark = escuro[rows, idx]
         ds = dmap(dark)
-        mask = ds < dn
+        mask = _forced(ds < dn, force)
         out = painted.copy()
         sel = mask.repeat(8, 0).repeat(8, 1)
         out[sel] = dark[sel]
@@ -2257,7 +2483,8 @@ def build(rgb, pals, resp, vq=None, seed=0):
                 rgb, rec, tile_pal, pals, new, "highlight", shadow_mask)
     elif mode in ("shadow", "highlight", "both"):
         new, shadow_mask, hl_tiles, hl_gain, hl_img, hl_win = vdp_effects(
-            rgb, rec, tile_pal, pals, new, mode)
+            rgb, rec, tile_pal, pals, new, mode,
+            force=region_force(resp, h // 8, w // 8))
     if (rec == 0).any():
         new[rec == 0] = backdrop_shown(pals, rec, shadow_mask)
     # The metric leaves out the backdrop of the SOURCE. v1 left out every pixel
@@ -2280,7 +2507,7 @@ def build(rgb, pals, resp, vq=None, seed=0):
     if shadow_mask is not None:
         sh_px = np.repeat(np.repeat(np.asarray(shadow_mask, bool), 8, 0), 8, 1)
         jump = normal_shadow_jump(rgb, new, sh_px, ~keep)
-    if resp.get("dithering", "none") == "none":
+    if not uses_dither(resp):
         seen = m["de_mean"]
     else:
         # v1 passed rgb[keep] (a flat list of pixels) to the block average, which
@@ -2331,16 +2558,18 @@ def palette_options(rgb, pals, resp, target=None):
         hole_err = []
         for kc in (key, shadow_palette(key)):
             hole_err.append(np.sqrt(((src - rgb_to_lab(kc.astype(np.float64))) ** 2).sum(1)))
+    # v2.18: each region paints with its own recipe (one recipe without regions)
+    specs = region_specs(resp, h // 8, w // 8)
     for j, pal in enumerate(effs):
         pal = np.asarray(pal, np.uint8)
-        i, e = _paint_lab_err(lab, rgb_to_lab(pal[base:]), (h, w), resp["dithering"],
-                              resp.get("dither_strength", DITHER_DEFAULT))
+        i, e, dot = _paint_regions(lab, rgb_to_lab(pal[base:]), (h, w), specs)
         e2 = (e ** 2).reshape(-1)
-        if resp["dithering"] == "none":
+        if dot is False:
             g2 = e2.copy()          # no dots: the score is the plain error
         else:
             lp = rgb_to_lab(pal[base:])
-            g2 = e2 + DITHER_GRAIN_W * ((lab - lp[i.reshape(-1)]) ** 2).sum(1)
+            grain = DITHER_GRAIN_W * ((lab - lp[i.reshape(-1)]) ** 2).sum(1)
+            g2 = e2 + (grain if dot is True else grain * dot.reshape(-1))
         i = i + base
         if mask is not None:
             i.reshape(-1)[mask] = 0
@@ -2479,6 +2708,263 @@ def normal_shadow_jump(rgb, shown, shadow_px, hole=None):
     return (float((d * wt).sum() / wt.sum()), float(wt.sum() / max(1, int(v.sum()))))
 
 
+# --------------------------------------------------------------------------
+# v2.18: regions - parts of the picture converted with their own recipe
+# --------------------------------------------------------------------------
+# The author marks parts of the picture in the Regions window (the sky, the
+# ground, a building) and gives each one its own recipe: another dither, dot
+# strength or solid/dots preference, and a shadow rule (never shadow, always
+# shadow). The rest of the picture follows the sweep. A region is a set of
+# tiles (the palette and the priority live in the map entry, per tile), so
+# every tile follows ONE recipe. The palettes are still shared by the whole
+# picture: the regions compete for the same colours.
+# The marks are kept in <image>.regions.json, next to the image, at the size
+# of the source; the sweep scales and pads them with the picture and gives
+# each tile the region that holds most of its pixels.
+REGION_FORMAT = "md-regions"
+REGION_MAX = 8
+REGION_SHADOW = ("free", "never", "always")
+
+
+def regions_path_for(source):
+    """Where the Regions window keeps the marks of an image."""
+    return os.path.splitext(source)[0] + ".regions.json"
+
+
+def region_recipe(d):
+    """A checked recipe. None in a field means: the same as the sweep."""
+    def same(v):
+        return None if v in (None, "", "same") else v
+    dith = same(d.get("dithering"))
+    if dith is not None and dith not in DITHERS:
+        raise SystemExit(f"region {d.get('name')!r}: unknown dither {dith!r}")
+    st = same(d.get("dither_strength"))
+    if st is not None:
+        try:
+            st = strength_text(st)
+        except SystemExit:
+            raise SystemExit(f"region {d.get('name')!r}: unknown dot strength {st!r}")
+    so = same(d.get("solid"))
+    if so is not None:
+        so = float(so)
+        if not 0.0 <= so <= 1.0:
+            raise SystemExit(f"region {d.get('name')!r}: solid vs dots {so}: use 0 to 1")
+    sh = same(d.get("shadow")) or "free"
+    if sh not in REGION_SHADOW:
+        raise SystemExit(f"region {d.get('name')!r}: shadow {sh!r}: use "
+                         + ", ".join(REGION_SHADOW))
+    se = same(d.get("second"))
+    if se is not None:
+        se = float(se)
+        if not 0.0 <= se <= 1.0:
+            raise SystemExit(f"region {d.get('name')!r}: second plane {se}: use 0 to 1")
+    return {"name": str(d.get("name") or "region"), "color": str(d.get("color") or "#ff3030"),
+            "dithering": dith, "dither_strength": st, "solid": so, "shadow": sh,
+            "second": se}
+
+
+def save_regions(path, mask, recipes):
+    """mask: one region number per source pixel (0 = not marked)."""
+    mask = np.ascontiguousarray(mask, np.uint8)
+    if len(recipes) > REGION_MAX:
+        raise SystemExit(f"at most {REGION_MAX} regions")
+    data = {"format": REGION_FORMAT, "version": 1,
+            "width": int(mask.shape[1]), "height": int(mask.shape[0]),
+            "regions": [region_recipe(r) for r in recipes],
+            "mask": base64.b64encode(zlib.compress(mask.tobytes(), 9)).decode("ascii")}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def load_regions(path):
+    """{"mask", "recipes", "path"} of a .regions.json file."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            j = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"regions file {path}: {exc}")
+    if not isinstance(j, dict) or j.get("format") != REGION_FORMAT:
+        raise SystemExit(f"{path} is not a regions file of this tool")
+    w, h = int(j["width"]), int(j["height"])
+    try:
+        mask = np.frombuffer(zlib.decompress(base64.b64decode(j["mask"])), np.uint8)
+        mask = mask.reshape(h, w).copy()
+    except Exception as exc:
+        raise SystemExit(f"regions file {path}: damaged marks ({exc})")
+    recipes = [region_recipe(r) for r in j.get("regions") or []]
+    if mask.size and int(mask.max()) > len(recipes):
+        raise SystemExit(f"regions file {path}: a mark has no region")
+    return {"mask": mask, "recipes": recipes, "path": os.path.abspath(path)}
+
+
+def mask_resize(mask, shape):
+    """The marks at another picture size (nearest: no region is invented)."""
+    h, w = shape[:2]
+    if mask.shape == (h, w):
+        return mask
+    return np.asarray(Image.fromarray(np.ascontiguousarray(mask, np.uint8)).resize(
+        (w, h), Image.NEAREST), np.uint8)
+
+
+def mask_pad(mask, shape):
+    """The marks of a picture padded at the bottom/right (pad8): not marked."""
+    h, w = shape[:2]
+    if mask.shape == (h, w):
+        return mask
+    out = np.zeros((h, w), np.uint8)
+    out[:min(h, mask.shape[0]), :min(w, mask.shape[1])] = mask[:h, :w]
+    return out
+
+
+def region_tiles(mask):
+    """Per 8x8 tile, the region that holds most of its pixels (a tie goes to
+    the lower number, 0 = not marked)."""
+    h, w = mask.shape
+    nh, nw = h // 8, w // 8
+    t = mask[:nh * 8, :nw * 8].reshape(nh, 8, nw, 8).transpose(0, 2, 1, 3).reshape(nh, nw, 64)
+    k = int(t.max()) + 1 if t.size else 1
+    counts = np.stack([(t == r).sum(2) for r in range(k)])
+    return counts.argmax(0).astype(np.uint8)
+
+
+def region_resp(mask, recipes):
+    """What a run carries: the region of every tile and the recipes."""
+    tiles = region_tiles(mask)
+    return {"tiles": tiles, "recipes": [region_recipe(r) for r in recipes]}
+
+
+def _regions(resp, nh, nw):
+    reg = resp.get("regions")
+    if not reg:
+        return None
+    tiles = np.asarray(reg["tiles"])
+    if tiles.shape != (nh, nw):
+        raise SystemExit(f"internal error: regions of {tiles.shape[1]}x{tiles.shape[0]} "
+                         f"tiles on a picture of {nw}x{nh} tiles")
+    return tiles, reg["recipes"]
+
+
+def region_specs(resp, nh, nw):
+    """The paint recipes of a run: [(dither, strength, solid, tile mask)].
+    Without regions one, the run's own, with mask None (every tile). solid
+    None = the global preference."""
+    base = (resp["dithering"], resp.get("dither_strength", DITHER_DEFAULT), None)
+    reg = _regions(resp, nh, nw)
+    if reg is None:
+        return [base + (None,)]
+    tiles, recipes = reg
+    groups = {}
+    for r in range(len(recipes) + 1):
+        sel = tiles == r
+        if not sel.any():
+            continue
+        if r == 0:
+            key = base
+        else:
+            rc = recipes[r - 1]
+            key = (rc["dithering"] or base[0], rc["dither_strength"] or base[1],
+                   rc["solid"])
+        if key[0] == "none":
+            key = ("none", base[1], None)     # no dots: strength and solid do nothing
+        groups[key] = groups[key] | sel if key in groups else sel
+    if len(groups) == 1:
+        return [next(iter(groups)) + (None,)]
+    return [k + (m,) for k, m in groups.items()]
+
+
+def region_force(resp, nh, nw):
+    """Per tile: -1 free, 0 never shadow, 1 always shadow; None = all free."""
+    reg = _regions(resp, nh, nw)
+    if reg is None:
+        return None
+    tiles, recipes = reg
+    f = np.full((nh, nw), -1, np.int8)
+    for r, rc in enumerate(recipes, 1):
+        if rc["shadow"] == "never":
+            f[tiles == r] = 0
+        elif rc["shadow"] == "always":
+            f[tiles == r] = 1
+    return f if (f >= 0).any() else None
+
+
+def uses_dither(resp):
+    """True when some tile of the run is dithered (a strength of 0% draws no dots)."""
+    base_st = resp.get("dither_strength", DITHER_DEFAULT)
+    if resp.get("dithering", "none") != "none" and strength_pct(base_st) > 0:
+        return True
+    reg = resp.get("regions")
+    if not reg:
+        return False
+    tiles = np.asarray(reg["tiles"])
+    return any((rc["dithering"] or resp.get("dithering", "none")) != "none"
+               and strength_pct(rc.get("dither_strength") or base_st) > 0
+               and (tiles == r).any()
+               for r, rc in enumerate(reg["recipes"], 1))
+
+
+def region_summary(recipes):
+    """One line per region: what it changes."""
+    out = []
+    for rc in recipes:
+        bits = []
+        if rc["dithering"]:
+            bits.append(f"dither {rc['dithering']}")
+        if rc["dither_strength"]:
+            bits.append(f"dots {rc['dither_strength']}")
+        if rc["solid"] is not None:
+            bits.append(f"solid vs dots {rc['solid'] * 100:.0f}%")
+        if rc["shadow"] == "never":
+            bits.append("never shadow")
+        elif rc["shadow"] == "always":
+            bits.append("always shadow")
+        if rc.get("second") is not None:
+            bits.append("one plane" if rc["second"] == 0 else
+                        f"second plane {rc['second'] * 100:.0f}%")
+        out.append(f"{rc['name']}: " + (", ".join(bits) if bits else "same as the sweep"))
+    return out
+
+
+def _paint_with(lab, lab_pal, shape, mode, strength, solid):
+    """_paint_lab_err with its own solid/dots preference (None = global)."""
+    if solid is None or mode == "none":
+        return _paint_lab_err(lab, lab_pal, shape, mode, strength)
+    global SOLID_PREF
+    old = SOLID_PREF
+    SOLID_PREF = float(solid)
+    try:
+        return _paint_lab_err(lab, lab_pal, shape, mode, strength)
+    finally:
+        SOLID_PREF = old
+
+
+def _paint_regions(lab, lab_pal, shape, specs):
+    """Paint with each recipe where it applies: (index, error, dotted).
+    A recipe paints the box around its tiles, started on a multiple of 16 px
+    so every ordered pattern keeps the phase of the whole picture."""
+    if len(specs) == 1 and specs[0][3] is None:
+        d, s, so, _ = specs[0]
+        i, e = _paint_with(lab, lab_pal, shape, d, s, so)
+        return i, e, d != "none"
+    h, w = shape
+    lab3 = lab.reshape(h, w, 3)
+    i_out = np.zeros((h, w), np.int64)
+    e_out = np.zeros((h, w), np.float64)
+    dot = np.zeros((h, w), bool)
+    for d, s, so, tm in specs:
+        ys, xs = np.nonzero(tm)
+        y0, y1 = (int(ys.min()) * 8) // 16 * 16, (int(ys.max()) + 1) * 8
+        x0, x1 = (int(xs.min()) * 8) // 16 * 16, (int(xs.max()) + 1) * 8
+        sub = np.ascontiguousarray(lab3[y0:y1, x0:x1]).reshape(-1, 3)
+        ii, ee = _paint_with(sub, lab_pal, (y1 - y0, x1 - x0), d, s, so)
+        px = np.repeat(np.repeat(tm, 8, 0), 8, 1)[y0:y1, x0:x1]
+        i_out[y0:y1, x0:x1][px] = np.asarray(ii).reshape(y1 - y0, x1 - x0)[px]
+        e_out[y0:y1, x0:x1][px] = np.asarray(ee).reshape(y1 - y0, x1 - x0)[px]
+        dot[y0:y1, x0:x1][px] = d != "none"
+    return i_out, e_out, dot
+
+
 def _px_shadow(tile_pal, n):
     return np.repeat(np.repeat(np.asarray(tile_pal) >= n, 8, 0), 8, 1)
 
@@ -2489,7 +2975,27 @@ SHADOW_FLAT_MARGIN = 2.0  # extra dE shadow must win by on a flat tile
 SHADOW_FLAT_STD = 8.0    # source tile Lab std where a tile counts as flat
 
 
-def shadow_choice(rgb, block, n, score=None, home=None):
+def _forced(st, force):
+    """v2.18: the regions that never or always take shadow."""
+    if force is None:
+        return st
+    return np.where(force >= 0, force == 1, st)
+
+
+def force_states(tile_pal, block, n, force):
+    """Effective tile palettes that obey the region shadow rules: the best
+    palette of the state the rule asks for."""
+    if force is None:
+        return tile_pal
+    tp = np.asarray(tile_pal).astype(np.int64)
+    bn = block[:n].argmin(0)
+    bs = block[n:].argmin(0) + n
+    tp = np.where((force == 0) & (tp >= n), bn, tp)
+    tp = np.where((force == 1) & (tp < n), bs, tp)
+    return tp.astype(np.uint8)
+
+
+def shadow_choice(rgb, block, n, score=None, home=None, force=None):
     """Normal or shadow per tile, with a margin and neighbour coherence.
 
     The plain argmin let every tile pick on its own: on a smooth sky the
@@ -2501,6 +3007,7 @@ def shadow_choice(rgb, block, n, score=None, home=None):
     detail, edges between tiles are not visible and the cost fades).
     home (v2.17, uniformity): (cost if shadow, cost if normal) per tile, for
     the pixels whose source colour lives mostly in the other state.
+    force (v2.18, regions): per tile -1 free, 0 never shadow, 1 always.
     Returns effective tile palettes (0..n-1 normal, n..2n-1 shadow).
     """
     h, w = rgb.shape[:2]
@@ -2522,7 +3029,7 @@ def shadow_choice(rgb, block, n, score=None, home=None):
         en = en + home[1]
         es = es + home[0]
     nw_ = SHADOW_NEIGH_W * flat
-    st = es < en - margin
+    st = _forced(es < en - margin, force)
     nb_tot = np.zeros((nh, nw))
     nb_tot[1:] += 1
     nb_tot[:-1] += 1
@@ -2537,7 +3044,7 @@ def shadow_choice(rgb, block, n, score=None, home=None):
         nb[:, :-1] += f[:, 1:]
         cost_s = es + nw_ * (nb_tot - nb)
         cost_n = en + nw_ * nb
-        new = cost_s < cost_n - margin
+        new = _forced(cost_s < cost_n - margin, force)
         if np.array_equal(new, st):
             break
         st = new
@@ -2655,7 +3162,9 @@ def contour_objects(rgb):
     import hashlib
     from scipy import ndimage
     a = np.ascontiguousarray(rgb)
-    key = (a.shape, hashlib.blake2b(a.tobytes(), digest_size=16).hexdigest())
+    # the patches depend on how colours are measured: keyed by it too
+    key = (a.shape, hashlib.blake2b(a.tobytes(), digest_size=16).hexdigest(),
+           COLOR_SPACE, COLOR_WEIGHT, GREY_MODE)
     if key in _CONTOUR_CACHE:
         return _CONTOUR_CACHE[key]
     h, w = a.shape[:2]
@@ -2851,8 +3360,15 @@ def assign_palettes(rgb, pals, resp):
     Drive allows: a few palettes in CRAM and every tile free to pick any of
     them - no bands and no geometric restriction.
     """
+    return assign_target(rgb, pals, resp)[:3]
+
+
+def assign_target(rgb, pals, resp):
+    """assign_palettes plus the picture aimed at (None = the source; another
+    one only with the normal/shadow uniformity)."""
     h, w = rgb.shape[:2]
     u = uniform_of(resp)
+    target = None
     idx, tile_pal, err = _assign_once(rgb, pals, resp)
     if u > 0:
         # v2.17: the colours the first pass showed tell which source colours
@@ -2864,6 +3380,7 @@ def assign_palettes(rgb, pals, resp):
         plan = uniform_plan(rgb, eff[rows, idx], _px_shadow(tile_pal, n), u, hole)
         if plan is not None:
             idx, tile_pal, _ = _assign_once(rgb, pals, resp, *plan)
+            target = plan[0]
             # the error is still measured against the source
             rec = eff[np.repeat(np.repeat(tile_pal, 8, 0), 8, 1), idx]
             e2 = ((rgb_to_lab(rec.reshape(-1, 3).astype(np.float64))
@@ -2871,7 +3388,7 @@ def assign_palettes(rgb, pals, resp):
             if hole is not None:
                 e2[hole.reshape(-1)] = 0.0
             err = float(e2.reshape(h // 8, 8, w // 8, 8).mean(axis=(1, 3)).sum())
-    return idx, tile_pal, err
+    return idx, tile_pal, err, target
 
 
 def _assign_once(rgb, pals, resp, target=None, home=None):
@@ -2882,9 +3399,11 @@ def _assign_once(rgb, pals, resp, target=None, home=None):
     block = np.stack([o[1].reshape(nh, 8, nw, 8).mean(axis=(1, 3)) for o in opts])
     score = np.stack([o[2].reshape(nh, 8, nw, 8).mean(axis=(1, 3)) for o in opts])
     tile_pal = block.argmin(0).astype(np.uint8)
+    force = None
     if shadow_on(resp) and len(block) == 2 * len(pals):
         n = len(pals)
-        state = shadow_choice(rgb, block, n, score, home) >= n
+        force = region_force(resp, nh, nw)
+        state = shadow_choice(rgb, block, n, score, home, force) >= n
         bn = block[:n].argmin(0)
         bs = block[n:].argmin(0) + n
         tile_pal = np.where(state, bs, bn).astype(np.uint8)
@@ -2894,12 +3413,21 @@ def _assign_once(rgb, pals, resp, target=None, home=None):
                                     [effs[j][stack[j]] for j in range(len(effs))])
         if resp.get("shadow_contour", True):
             tile_pal = keep_contours(rgb, block, n, tile_pal)
+        tile_pal = force_states(tile_pal, block, n, force)
     rows =np.repeat(np.repeat(tile_pal, 8, 0), 8, 1)
     idx = np.take_along_axis(stack, rows[None], axis=0)[0]
     if (shadow_on(resp) and len(block) == 2 * len(pals)
             and resp.get("shadow_clean", True)):
         hole = backdrop_mask(rgb, resp) if resp.get("key") is not None else None
         tile_pal, idx = clean_shadow_edges(rgb, pals, tile_pal, idx, stack, block, hole)
+        if force is not None:
+            # the clean-up may turn an "always shadow" region normal: back
+            tp2 = force_states(tile_pal, block, len(pals), force)
+            moved = np.repeat(np.repeat(tp2 != tile_pal, 8, 0), 8, 1)
+            if moved.any():
+                rows2 = np.repeat(np.repeat(tp2, 8, 0), 8, 1)
+                idx[moved] = np.take_along_axis(stack, rows2[None], axis=0)[0][moved]
+                tile_pal = tp2
     iy = np.arange(nh)[:, None]
     ix = np.arange(nw)[None, :]
     err = float(block[tile_pal, iy, ix].sum())
@@ -2913,12 +3441,14 @@ def paint_tiles(rgb, pals, resp, tile_pal):
     return np.take_along_axis(stack, rows[None], axis=0)[0]
 
 
-def palettes_for_tiles(rgb, tile_pal, idx, n, resp, seed=0, previous=None, px_weights=None):
+def palettes_for_tiles(rgb, tile_pal, idx, n, resp, seed=0, previous=None, px_weights=None,
+                       aim=None):
     """Recompute each palette from the pixels of the tiles that picked it.
 
     A palette that kept fewer than ~2% of the tiles is re-seeded from the tiles
     the current result gets worst, so an empty cluster does not stay empty and
-    the CRAM slot is not wasted.
+    the CRAM slot is not wasted. aim: the colours to fit instead
+    of the source (the error is still measured on the source).
     """
     h, w = rgb.shape[:2]
     nh, nw = h // 8, w // 8
@@ -2931,7 +3461,7 @@ def palettes_for_tiles(rgb, tile_pal, idx, n, resp, seed=0, previous=None, px_we
     lab = rgb_to_lab(rgb).reshape(-1, 3)
     # the error is measured on what is shown; the palette is fitted to what
     # the CRAM must hold (shadow tiles un-shadowed)
-    fit_src = rgb
+    fit_src = rgb if aim is None else aim
     u = uniform_of(resp)
     if u > 0 and previous is not None:
         # v2.17: the colours aimed at, so the palettes hold the shared ones
@@ -3018,7 +3548,929 @@ def optimize_palettes(rgb, resp, seed=0, weights=None, rounds=3, px_weights=None
             pals, tile_pal = cand, tp2
         else:
             break
+    # v2.21: the palette search below (learn) is the default; learn=False is
+    # the search of v2.20 and before (old sweeps export as they were drawn)
+    learn = bool(resp.get("learn", True)) and px_weights is None
+    if learn:
+        best = learn_palettes(rgb, resp, best, seed, rounds)
+    if px_weights is None and second_prices(resp, rgb, n) is not None:
+        out = second_palettes(rgb, resp, best[1], seed, rounds)
+        if learn:
+            pals = learn_order(out[0])
+            return (pals,) + tuple(assign_palettes(rgb, pals, resp)[:2])
+        return out
+    if resp.get("fine") and px_weights is None:
+        best = fine_palettes(rgb, resp, best, seed, rounds)
+    if learn:
+        pals = learn_order(best[1])
+        idx, tp, _ = assign_palettes(rgb, pals, resp)
+        return pals, idx, tp
     return best[1], best[2], best[3]
+
+
+FINE_AIMS = ((None, 1.0), ("picture", 1.3), ("tile", 1.6))
+
+
+def more_contrast(rgb, hole, around, k):
+    """The picture with its colours pushed away from the mean of the picture or
+    of each tile (backdrop pixels left out of the mean)."""
+    f = np.asarray(rgb, np.float64)
+    art = (~hole).astype(np.float64)[..., None]
+    if around == "tile":
+        h, w = hole.shape
+
+        def add(a):
+            return a.reshape(h // 8, 8, w // 8, 8, -1).sum(axis=(1, 3))
+        m = _up8(add(f * art) / np.maximum(add(art), 1.0))
+    else:
+        m = (f * art).sum((0, 1)) / max(1.0, art.sum())
+    return np.clip(np.round(m + k * (f - m)), 0, 255).astype(np.uint8)
+
+
+def fine_palettes(rgb, resp, best, seed=0, rounds=3):
+    """v2.19 fine palette search, one plane: go on from the usual palettes with
+    the colour-by-colour search, then the usual rounds from what it found.
+
+    The search does not see the dots, and dots mix colours: they need colours
+    a little more extreme than the picture has. So with a dither it runs three
+    times, the last two aimed at more contrast (FINE_AIMS). The best picture
+    wins, the usual palettes included: by the error the eye sees with dots, by
+    the plain error without them (or when the uniformity counts too)."""
+    n = len(best[1])
+    dots = uses_dither(resp)
+    hole = (backdrop_mask(rgb, resp) if resp.get("key") is not None
+            else np.zeros(rgb.shape[:2], bool))
+
+    def run(p):
+        idx, tp, err = assign_palettes(rgb, p, resp)
+        return err, p, idx, tp
+
+    def score(c):
+        if not dots or uniform_of(resp) > 0:
+            return c[0]
+        shown = np.asarray(eff_pals(c[1], resp), np.uint8)[_up8(np.asarray(c[3])), c[2]]
+        return percebido(rgb, shown)
+    options = [best]
+    for around, k in (FINE_AIMS if dots else FINE_AIMS[:1]):
+        aim = more_contrast(rgb, hole, around, k) if around else None
+        cur = run(search_palettes(rgb, resp, best[1], seed, aim=aim))
+        options.append(cur)
+        for r in range(2 * rounds):
+            cand, _ = palettes_for_tiles(rgb, cur[3], cur[2], n, resp,
+                                         seed + 41 * (r + 1), cur[1])
+            new = run([cur[1][i] if c is None else c for i, c in enumerate(cand)])
+            if new[0] >= cur[0] - 1e-6:
+                break
+            cur = new
+            options.append(cur)
+    return min(options, key=score)
+
+
+# --------------------------------------------------------------------------
+# v2.21: the palette search (resp["learn"], on unless it is False; it was the
+# "new search" of the test build). Four ideas taken from a tiled palette
+# quantizer, on top of the band seed and the rounds above:
+#   1. split seed: one palette for the whole picture, then the palette that
+#      errs most is cut in two, until there are n (a second starting point,
+#      next to the horizontal bands; the better one goes on)
+#   2. swaps: the colour (or the palette) whose loss would cost least is
+#      replaced by half of the one that errs most, a few times; the best
+#      result seen is kept
+#   3. dots: with a dither, the palettes are fitted to a target pushed by what
+#      the eye still misses after mixing the dots, judged by that error
+#   4. order: palettes in a chain of the most alike, and the colours of each
+#      one under the most alike colours of the previous one (same index, same
+#      look: easier to edit, and more tiles can share a pattern)
+# With learn=False nothing here runs: the results of v2.20 and before.
+# --------------------------------------------------------------------------
+LEARN_SWAPS = 6          # rounds of swaps
+LEARN_WEAK = 0.5         # it goes when losing it costs < this x the worst one
+LEARN_AIM_STEPS = 4      # dot-aware fitting rounds
+LEARN_SAMPLE = 20000     # pixels sampled per palette for the colour swaps
+
+
+def _learn_hole(rgb, resp):
+    return (backdrop_mask(rgb, resp) if resp.get("key") is not None
+            else np.zeros(rgb.shape[:2], bool))
+
+
+def _learn_run(rgb, resp, pals):
+    idx, tp, err = assign_palettes(rgb, pals, resp)
+    return err, pals, idx, tp
+
+
+def _learn_rounds(rgb, resp, cur, seed, rounds):
+    """The usual rounds (palettes refitted to their tiles) while they help."""
+    n = len(cur[1])
+    for r in range(max(1, rounds)):
+        cand, _ = palettes_for_tiles(rgb, cur[3], cur[2], n, resp, seed + 53 * (r + 1), cur[1])
+        new = _learn_run(rgb, resp, [cur[1][i] if c is None else c for i, c in enumerate(cand)])
+        if new[0] >= cur[0] - 1e-6:
+            break
+        cur = new
+    return cur
+
+
+def _learn_blocks(rgb, pals, resp):
+    """Per option (palette, and its shadow when planned): the error of each tile."""
+    h, w = rgb.shape[:2]
+    return np.stack([o[1].reshape(h // 8, 8, w // 8, 8).mean(axis=(1, 3))
+                     for o in palette_options(rgb, pals, resp)])
+
+
+def _tile_feats(rgb, hole):
+    """Mean Lab colour of the art of each tile, and how many art pixels it has."""
+    h, w = hole.shape
+    lab = rgb_to_lab(rgb).reshape(h, w, 3)
+    art = (~hole).astype(np.float64)
+    cnt = art.reshape(h // 8, 8, w // 8, 8).sum(axis=(1, 3))
+    s = (lab * art[..., None]).reshape(h // 8, 8, w // 8, 8, 3).sum(axis=(1, 3))
+    return s / np.maximum(cnt, 1.0)[..., None], cnt
+
+
+def _split2(feats, cnt, mine):
+    """The tiles of mine in two groups: across their main colour axis, then
+    two-means. None when they cannot be split."""
+    where = np.argwhere(mine)
+    if len(where) < 2:
+        return None
+    pts, w = feats[mine], np.maximum(cnt[mine], 1.0)
+    c = pts - np.average(pts, axis=0, weights=w)
+    try:
+        _, _, vt = np.linalg.svd(c * np.sqrt(w)[:, None], full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
+    side = c @ vt[0] > 0
+    for _ in range(12):
+        if side.all() or not side.any():
+            return None
+        a = np.average(pts[side], axis=0, weights=w[side])
+        b = np.average(pts[~side], axis=0, weights=w[~side])
+        new = ((pts - a) ** 2).sum(1) < ((pts - b) ** 2).sum(1)
+        if (new == side).all():
+            break
+        side = new
+    if side.all() or not side.any():
+        return None
+    one = np.zeros(mine.shape, bool)
+    one[tuple(where[side].T)] = True
+    return one, mine & ~one
+
+
+def _fit_tiles(lab_fit, mine, hole_flat, resp, seed, k=15):
+    """A palette for the art pixels of the tiles in mine (None: too few)."""
+    hit = _up8(mine).reshape(-1) & ~hole_flat
+    if hit.sum() < k * 4:
+        return None
+    px = lab_fit[hit]
+    pal_x, _ = kmeans_md(px, k, None, seed)
+    pal_x = refine_palette(px, pal_x, k, None, seed)
+    return finish_palette(px.reshape(-1, 1, 3), pal_x, resp)
+
+
+def _lloyd_md(pts, cent, iterations=8):
+    """k-means in Lab from given centres (no fresh start), on the MD grid."""
+    w = np.ones(len(pts))
+    for _ in range(iterations):
+        idx = dists(pts, cent).argmin(1)
+        new = cent.copy()
+        for j in range(len(cent)):
+            m = idx == j
+            if m.any():
+                new[j] = pts[m].mean(0)
+        new = rgb_to_lab(snap_md(lab_to_rgb(new)).astype(np.float64))
+        new = _dedupe(new, pts, w)
+        done = np.abs(new - cent).max() < 0.4
+        cent = new
+        if done:
+            break
+    return snap_md(lab_to_rgb(cent))
+
+
+def learn_split_seed(rgb, resp, n, seed=0):
+    """Idea 1: one palette, then the palette that errs most is cut in two."""
+    hole = _learn_hole(rgb, resp)
+    feats, cnt = _tile_feats(rgb, hole)
+    labf = rgb_to_lab(rgb).reshape(-1, 3)
+    hf = hole.reshape(-1)
+    art = cnt > 0
+    first = _fit_tiles(labf, art, hf, resp, seed) if art.any() else None
+    if first is None:
+        return None
+    pals = [first]
+    while len(pals) < n:
+        m = len(pals)
+        blocks = _learn_blocks(rgb, pals, resp)
+        owner = blocks.argmin(0) % m
+        best_e = blocks.min(0)
+        total = np.array([best_e[(owner == p) & art].sum() for p in range(m)])
+        made = None
+        for p in np.argsort(total)[::-1]:
+            sp = _split2(feats, cnt, (owner == p) & art)
+            if sp is None:
+                continue
+            a = _fit_tiles(labf, sp[0], hf, resp, seed + 7 * m)
+            b = _fit_tiles(labf, sp[1], hf, resp, seed + 7 * m + 1)
+            if a is not None and b is not None:
+                made = (int(p), a, b)
+                break
+        if made is None:
+            return None
+        pals[made[0]] = made[1]
+        pals.append(made[2])
+    return pals
+
+
+def learn_swap(rgb, resp, best, seed=0, rounds=2):
+    """Idea 2: replace what is left over by half of what errs most."""
+    n = len(best[1])
+    hole = _learn_hole(rgb, resp)
+    feats, cnt = _tile_feats(rgb, hole)
+    art = cnt > 0
+    hf = hole.reshape(-1)
+    rnd = np.random.default_rng(seed + 211)
+    cur = top = best
+    for it in range(LEARN_SWAPS):
+        pals = [np.asarray(p, np.uint8).copy() for p in cur[1]]
+        blocks = _learn_blocks(rgb, pals, resp)
+        nopt = len(blocks)
+        owner_opt = blocks.argmin(0)
+        owner = owner_opt % n
+        best_e = blocks.min(0)
+        src = (shadow_equivalent(rgb, owner_opt >= n) if nopt > n else rgb)
+        lab_fit = rgb_to_lab(src).reshape(-1, 3)
+        changed, fresh = False, set()
+        if n > 1:
+            total = np.array([best_e[(owner == p) & art].sum() for p in range(n)])
+            removed = np.zeros(n)
+            for p in range(n):
+                m = (owner == p) & art
+                if m.any():
+                    others = [o for o in range(nopt) if o % n != p]
+                    removed[p] = (blocks[others].min(0)[m] - best_e[m]).sum()
+            worst, weak = int(total.argmax()), int(removed.argmin())
+            if weak != worst and removed[weak] < LEARN_WEAK * total[worst]:
+                sp = _split2(feats, cnt, (owner == worst) & art)
+                if sp is not None:
+                    a = _fit_tiles(lab_fit, sp[0], hf, resp, seed + 97 * it)
+                    b = _fit_tiles(lab_fit, sp[1], hf, resp, seed + 97 * it + 1)
+                    if a is not None and b is not None:
+                        pals[worst], pals[weak] = a, b
+                        changed, fresh = True, {worst, weak}
+        for p in range(n):
+            if p in fresh:
+                continue
+            m = _up8(owner == p).reshape(-1) & ~hf
+            if m.sum() < 60:
+                continue
+            px = lab_fit[m]
+            if len(px) > LEARN_SAMPLE:
+                px = px[rnd.choice(len(px), LEARN_SAMPLE, replace=False)]
+            cols = rgb_to_lab(np.asarray(pals[p][1:], np.float64))
+            if len(cols) < 3:
+                continue
+            d = dists(px, cols)
+            o = np.argsort(d, 1)[:, :2]
+            ar = np.arange(len(px))
+            d1, d2 = d[ar, o[:, 0]], d[ar, o[:, 1]]
+            err_c = np.bincount(o[:, 0], weights=d1, minlength=len(cols))
+            rem_c = np.bincount(o[:, 0], weights=d2 - d1, minlength=len(cols))
+            wc, bc = int(rem_c.argmin()), int(err_c.argmax())
+            if wc == bc or rem_c[wc] >= LEARN_WEAK * err_c[bc]:
+                continue
+            sel = px[o[:, 0] == bc]
+            if len(sel) < 2:
+                continue
+            c = sel - sel.mean(0)
+            try:
+                _, _, vt = np.linalg.svd(c, full_matrices=False)
+            except np.linalg.LinAlgError:
+                continue
+            side = c @ vt[0] > 0
+            if side.all() or not side.any():
+                continue
+            cols = cols.copy()
+            cols[bc], cols[wc] = sel[side].mean(0), sel[~side].mean(0)
+            new = _lloyd_md(px, cols)
+            new = refine_palette(px, new, len(cols), None, seed + it)
+            pals[p] = finish_palette(px.reshape(-1, 1, 3), new, resp)
+            changed = True
+        if not changed:
+            break
+        cur = _learn_rounds(rgb, resp, _learn_run(rgb, resp, pals), seed + 131 * (it + 1),
+                            rounds)
+        if cur[0] < top[0] - 1e-6:
+            top = cur
+    return top
+
+
+def _learn_shown(rgb, resp, c):
+    return np.asarray(eff_pals(c[1], resp), np.uint8)[_up8(np.asarray(c[3])), c[2]]
+
+
+def learn_dots(rgb, resp, best, seed=0):
+    """Idea 3: with a dither, the colours are fitted to the dots they make.
+
+    With the dots of the current result held still, the colours that bring
+    the picture the eye mixes (blurred, in linear light) closest to the source
+    are a least-squares answer: one small linear system. They go on the MD
+    grid, the picture is dithered again, and they stay only when the error the
+    eye sees drops (a full, half or quarter step, the best of the three).
+    Shadow pixels and the backdrop are held as they are."""
+    if not uses_dither(resp) or uniform_of(resp) > 0:
+        return best
+    n = len(best[1])
+    keep = ~_learn_hole(rgb, resp)
+    if not keep.any():
+        return best
+
+    def score(c):
+        return percebido(rgb, _learn_shown(rgb, resp, c), keep)
+    s_blur = _gauss(_srgb_to_linear(rgb.astype(np.float64)), PERCEIVED_SIGMA)
+    cur, cs = best, score(best)
+    for _ in range(LEARN_AIM_STEPS):
+        shown = _learn_shown(rgb, resp, cur)
+        tpe = _up8(np.asarray(cur[3])).astype(np.int64)
+        ix = np.asarray(cur[2]).astype(np.int64)
+        free = (tpe < n) & (ix > 0)
+        key = np.where(free, tpe * 16 + ix, -1)
+        ks = np.unique(key[key >= 0])
+        if not len(ks):
+            break
+        held = _srgb_to_linear(shown.astype(np.float64))
+        held[free] = 0.0
+        T = (s_blur - _gauss(held, PERCEIVED_SIGMA))[keep]
+        B = _gauss((key[..., None] == ks[None, None, :]).astype(np.float64),
+                   PERCEIVED_SIGMA)[keep]
+        A = B.T @ B
+        X0 = np.stack([_srgb_to_linear(np.asarray(cur[1][k // 16][k % 16], np.float64))
+                       for k in ks])
+        lam = 1e-3 * float(np.trace(A)) / len(ks) + 1e-9
+        try:
+            X = np.linalg.solve(A + lam * np.eye(len(ks)), B.T @ T + lam * X0)
+        except np.linalg.LinAlgError:
+            break
+        trial = None
+        for step in (1.0, 0.5, 0.25):
+            Xs = np.clip(X0 + step * (X - X0), 0.0, 1.0)
+            cols = snap_md(_linear_to_srgb(Xs).reshape(-1, 1, 3)).reshape(-1, 3)
+            P = [np.asarray(p, np.uint8).copy() for p in cur[1]]
+            for k, c in zip(ks, cols):
+                P[k // 16][k % 16] = c
+            new = _learn_run(rgb, resp, P)
+            s = score(new)
+            if trial is None or s < trial[0]:
+                trial = (s, new)
+        if trial[0] >= cs - 1e-6:
+            break
+        cs, cur = trial
+    return cur
+
+
+def learn_palettes(rgb, resp, best, seed=0, rounds=2):
+    """The new search, from the current result: never worse than it (by the
+    plain error, or by the error the eye sees when there are dots)."""
+    n = len(best[1])
+    keep = ~_learn_hole(rgb, resp)
+    dots = uses_dither(resp) and uniform_of(resp) <= 0
+
+    def shown_err(c):
+        # what the gallery shows: the error the eye sees with dots, the mean
+        # error without them (the search itself weighs big errors more)
+        if not keep.any():
+            return c[0]
+        sh = _learn_shown(rgb, resp, c)
+        if dots:
+            return percebido(rgb, sh, keep)
+        return metrics(rgb[keep], sh[keep])["de_mean"]
+    options = [best]
+    if n > 1:
+        sp = learn_split_seed(rgb, resp, n, seed)
+        if sp is not None:
+            alt = _learn_rounds(rgb, resp, _learn_run(rgb, resp, sp), seed + 17, rounds)
+            options.append(alt)
+            if alt[0] < best[0] - 1e-6:
+                best = alt
+    best = learn_swap(rgb, resp, best, seed, rounds)
+    options.append(best)
+    if dots:
+        options.append(learn_dots(rgb, resp, min(options, key=shown_err), seed))
+    return min(options, key=shown_err)
+
+
+def learn_order(pals):
+    """Idea 4: palettes in a chain of the most alike; the colours of each one
+    under the most alike colours of the one before (index 0, the backdrop,
+    stays). Only the order changes."""
+    import itertools
+    from scipy.optimize import linear_sum_assignment
+    P = [np.asarray(p, np.uint8) for p in pals]
+    n = len(P)
+    if n < 2 or any(len(p) != len(P[0]) or len(p) < 3 for p in P):
+        return P
+    labs = [rgb_to_lab(p[1:].astype(np.float64)) for p in P]
+
+    def match(a, b):
+        d = dists(a, b)
+        r, c = linear_sum_assignment(d)
+        return c[np.argsort(r)], float(d[r, c].sum())
+    cost = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                cost[i, j] = match(labs[i], labs[j])[1]
+    order = min(itertools.permutations(range(n)),
+                key=lambda pr: (round(sum(cost[pr[i], pr[i + 1]] for i in range(n - 1)), 6),
+                                float(luma(P[pr[0]][1:].astype(np.float64)).mean())))
+    out = [P[order[0]]]
+    prev = labs[order[0]]
+    for j in order[1:]:
+        cidx, _ = match(prev, labs[j])
+        out.append(np.vstack([P[j][:1], P[j][1:][cidx]]))
+        prev = labs[j][cidx]
+    return out
+
+
+# --------------------------------------------------------------------------
+# v2.19: the second plane - two palettes on one tile
+# --------------------------------------------------------------------------
+# A map entry has one palette, so a tile shows 15 colours. But plane A lies
+# over plane B and its index 0 is transparent: a cell drawn on both planes
+# shows up to 30 colours of two palettes. Plane B keeps the usual conversion,
+# a complete picture by itself, and plane A gets the pixels that another
+# palette draws better, only on the cells where that pays (the "second plane"
+# value: 0 = off, higher = used more). Every such cell costs a tile more.
+# With shadow/highlight a cell is darkened only when BOTH planes are low
+# priority, so the two tiles of a cell always share the state.
+SECOND_PRICE = 12.0      # dE^2 (tile mean) a cell must gain at 50%
+SECOND_MIN = 1.0         # and at 100%
+
+
+def second_price(u):
+    if u <= 0:
+        return np.inf
+    return max(SECOND_MIN, SECOND_PRICE * (1.0 - u) / u)
+
+
+def second_prices(resp, rgb, n):
+    """Per tile, what a cell must gain to use plane A (inf = never); None when
+    no cell may (off, or one palette only: there is nothing to add)."""
+    if n < 2:
+        return None
+    nh, nw = rgb.shape[0] // 8, rgb.shape[1] // 8
+    base = float(resp.get("second") or 0.0)
+    out = np.full((nh, nw), second_price(base))
+    reg = _regions(resp, nh, nw)
+    if reg is not None:
+        for r, rc in enumerate(reg[1], 1):
+            if rc.get("second") is not None:
+                out[reg[0] == r] = second_price(rc["second"])
+    return out if np.isfinite(out).any() else None
+
+
+def _up8(a):
+    return np.repeat(np.repeat(a, 8, 0), 8, 1)
+
+
+def _tile_mean(a):
+    h, w = a.shape
+    return a.reshape(h // 8, 8, w // 8, 8).mean(axis=(1, 3))
+
+
+class SecondPlane:
+    """The choice of plane A for one picture and one set of palettes."""
+
+    def __init__(self, rgb, pals, resp, idx, tile_pal, target=None):
+        self.rgb, self.pals, self.resp = rgb, pals, resp
+        self.h, self.w = rgb.shape[:2]
+        self.n = len(pals)
+        self.price = second_prices(resp, rgb, self.n)
+        self.lab = rgb_to_lab(rgb if target is None else target).reshape(self.h, self.w, 3)
+        self.eff = np.asarray(eff_pals(pals, resp), np.uint8)
+        self.leff = np.stack([rgb_to_lab(p.astype(np.float64)) for p in self.eff])
+        self.hole = (backdrop_mask(rgb, resp) if resp.get("key") is not None
+                     else np.zeros((self.h, self.w), bool))
+        self.specs = region_specs(resp, self.h // 8, self.w // 8)
+        dot = np.zeros((self.h, self.w), bool)
+        for d, _, _, tm in self.specs:
+            if d != "none":
+                dot |= True if tm is None else _up8(tm)
+        self.dot = dot
+        self.one = np.asarray(idx, np.uint8)            # plane B alone
+        self.tp = np.asarray(tile_pal).astype(np.int64)
+        self._plan()
+
+    def error(self, shown):
+        """Per pixel: squared error; with dots, as the eye mixes it plus a
+        share of the grain (the same balance as the normal/shadow choice)."""
+        d = self.lab - shown
+        e = (d ** 2).sum(2)
+        if self.dot.any():
+            mixed = (_box3(d) ** 2).sum(2) + DITHER_GRAIN_W * e
+            e = np.where(self.dot, mixed, e)
+        e[self.hole] = 0.0
+        return e
+
+    def show(self, idx, tp, front=None, fpal=None):
+        out = self.leff[_up8(tp), idx]
+        if front is not None:
+            on = front > 0
+            out[on] = self.leff[_up8(fpal)[on], front[on]]
+        return out
+
+    def _other(self, k):
+        """The k-th other palette of every cell, in the same state."""
+        n = self.n
+        return (self.tp % n + k) % n + (self.tp // n) * n
+
+    def _pick(self, idx, options, allowed):
+        """Best option per cell: options = [(front idx, back idx, palette)]."""
+        e0 = _tile_mean(self.error(self.show(idx, self.tp)))
+        gain = np.zeros(e0.shape)
+        front = np.zeros((self.h, self.w), np.uint8)
+        back = idx.copy()
+        fpal = np.zeros(e0.shape, np.int64)
+        for f, b, q in options:
+            g = e0 - _tile_mean(self.error(self.show(b, self.tp, f, q)))
+            g[~_tile_any(f > 0)] = 0.0
+            better = (g > gain) & (g > self.price) & allowed
+            if better.any():
+                px = _up8(better)
+                front[px], back[px] = f[px], b[px]
+                fpal[better], gain[better] = q[better], g[better]
+        return front, back, fpal, gain
+
+    def _plan(self):
+        """Paint with both palettes at once and split the result."""
+        h, w, n = self.h, self.w, self.n
+        flat = np.ascontiguousarray(self.lab).reshape(-1, 3)
+        unions = {}
+        options = []
+        can = np.isfinite(self.price)
+        for k in range(1, n):
+            q = self._other(k)
+            f = np.zeros((h, w), np.uint8)
+            b = self.one.copy()
+            lo, hi = np.minimum(self.tp, q), np.maximum(self.tp, q)
+            for i, j in sorted({(int(a), int(c)) for a, c in zip(lo[can], hi[can])}):
+                if (i, j) not in unions:
+                    two = np.vstack([self.leff[i][1:], self.leff[j][1:]])
+                    unions[i, j] = np.asarray(_paint_regions(
+                        flat, two, (h, w), self.specs)[0]).reshape(h, w)
+                u = unions[i, j]
+                px = _up8((lo == i) & (hi == j) & can) & ~self.hole
+                own = _up8(self.tp == i)        # the back palette is the first 15
+                fr = px & ((u >= 15) == own)
+                bk = px & ~fr
+                f[fr] = (u[fr] % 15) + 1
+                b[bk] = (u[bk] % 15) + 1
+            options.append((f, b, q))
+        # tiles the shadow clean-up repainted keep their flat colour
+        self.front, self.back, self.fpal, self.gain = self._pick(self.one, options, can)
+
+    def cost(self, idx=None, tp=None, front=None, fpal=None):
+        """Total tile error plus the price of the cells on plane A."""
+        idx = self.back if idx is None else idx
+        tp = self.tp if tp is None else tp
+        front = self.front if front is None else front
+        fpal = self.fpal if fpal is None else fpal
+        used = _tile_any(front > 0)
+        return (float(_tile_mean(self.error(self.show(idx, tp, front, fpal))).sum())
+                + float(self.price[used].sum()))
+
+    def after_reduction(self, idx, tp):
+        """Plane A for a plane B whose tiles were merged: cells that did not
+        change keep theirs, the others are corrected pixel by pixel."""
+        tp = np.asarray(tp).astype(np.int64)
+        same = ~_tile_any(idx != self.back) & (tp == self.tp)
+        keep = same & _tile_any(self.front > 0)
+        old_tp, old_price = self.tp, self.price
+        self.tp = tp
+        eb = ((self.show(idx, tp) - self.lab) ** 2).sum(2)
+        near = []
+        for j in range(len(self.leff)):
+            d = dists(self.lab.reshape(-1, 3), self.leff[j][1:])
+            near.append((d.argmin(1).reshape(self.h, self.w).astype(np.uint8) + 1,
+                         d.min(1).reshape(self.h, self.w)))
+        ni = np.stack([a for a, _ in near])
+        ne = np.stack([e for _, e in near])
+        options = []
+        for k in range(1, self.n):
+            q = self._other(k)
+            rows = _up8(q)[None]
+            qi = np.take_along_axis(ni, rows, 0)[0]
+            qe = np.take_along_axis(ne, rows, 0)[0]
+            f = np.where((qe < eb - 1.0) & ~self.hole, qi, 0).astype(np.uint8)
+            options.append((f, idx, q))
+        front, _, fpal, gain = self._pick(idx, options, ~same & np.isfinite(self.price))
+        px = _up8(keep)
+        front[px] = self.front[px]
+        fpal[keep], gain[keep] = self.fpal[keep], self.gain[keep]
+        self.tp, self.price = old_tp, old_price
+        return front, fpal, gain
+
+
+def _tile_any(m):
+    h, w = m.shape
+    return m.reshape(h // 8, 8, w // 8, 8).any(axis=(1, 3))
+
+
+def two_plane_peak(back, front, scope="view"):
+    """window_peak of two planes: each one brings its own tiles (two images in
+    the .res, the empty tile of plane A included)."""
+    h, w = back.shape
+    nh, nw = h // 8, w // 8
+    ib = tile_ids(back).reshape(nh, nw)
+    ia = tile_ids(front).reshape(nh, nw)
+    wins = [(0, nw, 0, nh)] if scope == "image" else list(windows_of(nh, nw))
+    best = (-1, 0, 0, 0, 0)
+    for x0, x1, y0, y1 in wins:
+        c = (int(np.unique(ib[y0:y1, x0:x1]).size)
+             + int(np.unique(ia[y0:y1, x0:x1]).size))
+        if c > best[0]:
+            best = (c, x0, y0, x1, y1)
+    return best + (len(wins),)
+
+
+def drop_front(back, front, fpal, gain, cap, scope):
+    """Empty the plane A cells that gain least until the cap holds."""
+    front, fpal, gain = front.copy(), fpal.copy(), gain.copy()
+    while True:
+        c, x0, y0, x1, y1, _ = two_plane_peak(back, front, scope)
+        used = _tile_any(front > 0)
+        if c <= cap or not used.any():
+            return front, fpal, gain
+        ids = tile_ids(front).reshape(used.shape)
+        win = np.zeros(used.shape, bool)
+        win[y0:y1, x0:x1] = True
+        win &= used
+        if not win.any():
+            return front, fpal, gain      # plane B alone is over the cap here
+        kinds, inv = np.unique(ids[win], return_inverse=True)
+        worth = np.bincount(inv.reshape(-1), gain[win])
+        out = kinds[np.argsort(worth, kind="stable")[:c - cap]]
+        gone = win & np.isin(ids, out)
+        front[_up8(gone)] = 0
+        fpal[gone], gain[gone] = 0, 0.0
+
+
+def tile_room(w, h):
+    """Tiles two planes can have in a picture of w x h px: all the video memory
+    SGDK leaves below the first map (0xC000; 0xA800 with a 64x64 plane), less
+    its 16 system tiles. More than this and a map is written over the tiles."""
+    return (0xA800 if w > 256 and h > 256 else 0xC000) // 32 - 16
+
+
+def second_build(rgb, pals, resp, vq=None, seed=0):
+    """Both planes of a picture, inside the tile cap; None when no cell of
+    this picture uses plane A (then the one-plane conversion stands).
+
+    A cap typed by the author counts the tiles of the two planes; an automatic
+    one (resp["cap_auto"]) is the plane B cap, and plane A comes on top, up to
+    what the video memory holds (tile_room)."""
+    if second_prices(resp, rgb, len(pals)) is None:
+        return None
+    idx, tile_pal, _, target = assign_target(rgb, pals, resp)
+    sp = SecondPlane(rgb, pals, resp, idx, tile_pal, target)
+    if not (sp.front > 0).any():
+        return None
+    eff = eff_pals(pals, resp)
+    scope = resp.get("cap_scope", "image")
+
+    def reduced(src, cap):
+        i, tp, *_ = reduce_for_cap(src, eff, tile_pal, resp, cap, seed)
+        return (i, np.asarray(tp)) + sp.after_reduction(i, tp)
+
+    auto = vq is None or resp.get("cap_auto")
+    limit = tile_room(rgb.shape[1], rgb.shape[0]) if auto else vq   # both planes
+    most = limit if vq is None else min(limit, vq)                  # plane B
+    res = reduced(sp.back, vq if auto else None)
+    if two_plane_peak(res[0], res[2], scope)[0] > limit:
+        # two ways to fit, the better picture wins (so never worse than one
+        # plane with these palettes and this cap): a share for each plane, or
+        # all the tiles plane B may have and plane A with the rest
+        nb = count_for_cap(sp.back, resp)
+        total = two_plane_peak(sp.back, sp.front, scope)[0]
+        share = min(most, max(8, int(limit * nb / max(total, limit))))
+        options = []
+        for src, cap in ((sp.back, share), (sp.one, most)):
+            i, tp, f, fp, g = reduced(src, cap)
+            f, fp, g = drop_front(i, f, fp, g, limit, scope)
+            options.append((sp.cost(i, tp.astype(np.int64), f, fp)
+                            - float(sp.price[_tile_any(f > 0)].sum()),
+                            (i, tp, f, fp, g)))
+        res = min(options, key=lambda o: o[0])[1]
+    i, tp, f, fp, _ = res
+    if not (f > 0).any():
+        return None
+    n = len(pals)
+    on = f > 0
+    rows = np.where(on, _up8(fp), _up8(tp.astype(np.int64)))
+    real, sh = split_tile_pal(tp, n)
+    return {"idx": i, "tile_pal_eff": tp, "tile_pal": real, "shadow_mask": sh,
+            "front": f, "front_pal": (fp % n).astype(np.uint8),
+            "idx_both": np.where(on, f, i).astype(np.uint8),
+            "rows_both": rows, "peak": two_plane_peak(i, f, "view"),
+            "front_cells": int(_tile_any(on).sum())}
+
+
+def _second_refit(sp, seed):
+    """Each palette fitted to the pixels it shows, on either plane."""
+    n, k = sp.n, 15
+    on = sp.front > 0
+    rows = np.where(on, _up8(sp.fpal), _up8(sp.tp))
+    src = np.asarray(sp.rgb, np.float64)
+    low = rows >= n
+    fit = src
+    if low.any():
+        fit = src.copy()
+        fit[low] = unshadow(src[low])
+    lab = rgb_to_lab(fit).reshape(-1, 3)
+    fresh, warm = [], []
+    for i in range(n):
+        px = lab[((rows % n == i) & ~sp.hole).reshape(-1)]
+        if len(px) < k * 4:
+            fresh.append(sp.pals[i])
+            warm.append(sp.pals[i])
+            continue
+        for out, start in ((fresh, None), (warm, sp.pals[i])):
+            if start is None:
+                c, _ = kmeans_md(px, k, None, seed + i)
+            else:
+                c = _grid_steps(px, np.asarray(start, np.uint8)[1:])
+            c = refine_palette(px, c, k, None, seed + i)
+            out.append(finish_palette(px.reshape(-1, 1, 3), c, sp.resp))
+    return fresh, warm
+
+
+def _grid_steps(px, pal, rounds=4):
+    """Lloyd on the MD grid: every colour goes to the grid colour that fits
+    its pixels best (warm start, so a good palette is only improved)."""
+    glab = rgb_to_lab(MD_GRID_RGB.astype(np.float64))
+    pal = np.asarray(pal, np.uint8)
+    for _ in range(rounds):
+        who = dists(px, rgb_to_lab(pal.astype(np.float64))).argmin(1)
+        new = pal.copy()
+        for c in range(len(pal)):
+            m = px[who == c]
+            if len(m):
+                # the sum over the group depends only on its mean
+                new[c] = MD_GRID_RGB[dists(m.mean(0)[None], glab)[0].argmin()]
+        if np.array_equal(new, pal):
+            break
+        pal = new
+    return pal
+
+
+SEARCH_TILES = 450       # tiles the colour-by-colour search looks at
+SEARCH_TRIES = 700       # moves it tries
+
+
+def search_palettes(rgb, resp, pals, seed=0, tries=SEARCH_TRIES, aim=None):
+    """Colour-by-colour search for palettes, of one plane or of two.
+
+    Works on a sample of tiles, without dither: every tile takes its cheapest
+    option (one palette, or two of the same state plus the price of plane A;
+    without the second plane only the first).
+    A move swaps a colour between two palettes or drops a colour for one the
+    picture has; then each colour goes to the grid colour that fits the pixels
+    it paints. Only moves that lower the total stay. The k-means rounds alone
+    stop early: they never move a colour from one palette to another. aim: the
+    picture to look for instead of rgb (the backdrop is still the one of rgb).
+    """
+    n = len(pals)
+    rnd = np.random.default_rng(1000 + seed)
+    nh, nw = rgb.shape[0] // 8, rgb.shape[1] // 8
+    hole = (backdrop_mask(rgb, resp) if resp.get("key") is not None
+            else np.zeros(rgb.shape[:2], bool))
+    art = np.nonzero((~_tile_holes(hole)).reshape(-1))[0]
+    if not len(art):
+        return pals
+    if len(art) > SEARCH_TILES:
+        art = np.sort(rnd.choice(art, SEARCH_TILES, replace=False))
+    s = len(art)
+    px = to_px_tiles(rgb if aim is None else aim)[art].reshape(-1, 3)
+    gone = to_px_tiles(hole[..., None])[art].reshape(-1)
+    lab = rgb_to_lab(px)
+    grid = MD_GRID_RGB.astype(np.uint8)
+    states = [grid] + ([shadow_palette(grid)] if shadow_on(resp) else [])
+    dg = []
+    for g in states:
+        d = dists(lab, rgb_to_lab(np.asarray(g, np.float64))).astype(np.float32)
+        d[gone] = 0.0
+        dg.append(d)
+    near = (dists(px.astype(np.float64), grid.astype(np.float64)).argmin(1))[~gone]
+    price = second_prices(resp, rgb, n)
+    two = price is not None
+    if two:
+        price = price.reshape(-1)[art]
+    force = region_force(resp, nh, nw)
+    bar = np.zeros((len(states), s))
+    if force is not None and len(states) == 2:
+        f = force.reshape(-1)[art]
+        bar[0][f == 1] = 1e9
+        bar[1][f == 0] = 1e9
+    pairs = [(i, j) for i in range(n) for j in range(i + 1, n)] if two else []
+    start = np.array([[int(((grid.astype(int) - np.asarray(c, int)) ** 2).sum(1).argmin())
+                       for c in (list(np.asarray(p)[1:16]) + [np.asarray(p)[-1]] * 15)[:15]]
+                      for p in pals])
+
+    def tile(e):
+        return e.reshape(s, 64).mean(1)
+
+    across = [np.ascontiguousarray(d.T) for d in dg]   # a colour per row: fast
+
+    def look(p, was=None):
+        """(cost, option per tile, error per state and palette). was: palettes
+        and errors seen before, so only the palettes that changed are measured."""
+        keep = [was is not None and np.array_equal(p[i], was[0][i]) for i in range(n)]
+        e = [[was[1][st][i] if keep[i] else d[p[i]].min(0) for i in range(n)]
+             for st, d in enumerate(across)]
+        opts = []
+        for st in range(len(dg)):
+            opts += [tile(e[st][i]) + bar[st] for i in range(n)]
+            opts += [tile(np.minimum(e[st][i], e[st][j])) + price + bar[st] for i, j in pairs]
+        o = np.stack(opts)
+        return float(o.min(0).sum()), o.argmin(0), e
+
+    def steps(p, rounds, seen=None):
+        cost, pick, e = seen or look(p)
+        per = n + len(pairs)
+        for _ in range(rounds):
+            total = np.zeros((n, 15, len(grid)))
+            count = np.zeros((n, 15), int)
+            opt = np.repeat(pick, 64)
+            for st, d in enumerate(dg):
+                own = np.full(len(opt), -1)
+                for i in range(n):
+                    own[opt == st * per + i] = i
+                for k, (i, j) in enumerate(pairs):
+                    m = opt == st * per + n + k
+                    own[m] = np.where(e[st][i][m] <= e[st][j][m], i, j)
+                for i in range(n):
+                    m = np.nonzero((own == i) & ~gone)[0]
+                    if not len(m):
+                        continue
+                    c = d[np.ix_(m, p[i])].argmin(1)
+                    for col in np.unique(c):
+                        g = m[c == col]
+                        total[i, col] += d[g].sum(0)
+                        count[i, col] += len(g)
+            q = np.where(count > 0, total.argmin(2), p)
+            c2, pick2, e2 = look(q, (p, e))
+            if c2 >= cost - 1e-3:
+                break
+            p, cost, pick, e = q, c2, pick2, e2
+        return p, cost, e
+
+    p, cost, e = steps(start, 25)
+    for _ in range(tries):
+        q = p.copy()
+        if n > 1 and rnd.random() < 0.4:
+            i, j = rnd.choice(n, 2, replace=False)
+            a, b = rnd.integers(15), rnd.integers(15)
+            q[i, a], q[j, b] = p[j, b], p[i, a]
+        else:
+            q[rnd.integers(n), rnd.integers(15)] = near[rnd.integers(len(near))]
+        seen = look(q, (p, e))
+        if seen[0] < cost * 1.01:
+            q, c2, e2 = steps(q, 3, seen)
+            if c2 < cost - 1e-3:
+                p, cost, e = q, c2, e2
+    out = []
+    for i in range(n):
+        c = refine_palette(lab[~gone], grid[p[i]], 15, None, seed + i)
+        out.append(finish_palette(lab[~gone].reshape(-1, 1, 3), c, resp))
+    return out
+
+
+def to_px_tiles(a):
+    """(h, w, c) -> (tiles, 64, c), row-major."""
+    h, w, c = a.shape
+    return a.reshape(h // 8, 8, w // 8, 8, c).transpose(0, 2, 1, 3, 4).reshape(-1, 64, c)
+
+
+def _tile_holes(hole):
+    """Tiles that are all backdrop."""
+    h, w = hole.shape
+    return hole.reshape(h // 8, 8, w // 8, 8).all(axis=(1, 3))
+
+
+def second_palettes(rgb, resp, pals, seed=0, rounds=3):
+    """Go on from the one-plane palettes, now counting what plane A adds."""
+    def run(p):
+        idx, tp, _, target = assign_target(rgb, p, resp)
+        sp = SecondPlane(rgb, p, resp, idx, tp, target)
+        return sp.cost(), p, sp
+    best = min([run(pals), run(search_palettes(rgb, resp, pals, seed))],
+               key=lambda c: c[0])
+    for r in range(2 * rounds):
+        cands = [run(c) for c in _second_refit(best[2], seed + 17 * (r + 1))]
+        new = min(cands, key=lambda c: c[0])
+        if new[0] >= best[0] - 1e-6:
+            break
+        best = new
+    return best[1], best[2].back, best[2].tp.astype(np.uint8)
 
 
 def finish_palette(sub, pal_x, resp):
@@ -3477,7 +4929,7 @@ def ask(args, profile):
             print(f"3b) shadow border: {args.shadow_edges} (from the command line)")
         else:
             shadow_clean = _ask("3b) Shadow: flat dark areas ringed by bright detail -"
-                                " clean border (one solid colour) or dotted (old way)?",
+                                " clean border (one solid colour) or dotted?",
                                 "clean", ["clean", "dotted"]) == "clean"
     shadow_contour = True
     if mode in ("shadow", "both"):
@@ -3521,11 +4973,17 @@ def ask(args, profile):
     if dith == "none":
         dst = DITHER_DEFAULT
     elif getattr(args, "dither_strength", None):
-        dst = args.dither_strength
-        print(f"5b) dither strength: {dst} (from the command line)")
+        dst = strength_text(args.dither_strength)
+        print(f"5b) dither strength: {dst}% (from the command line)")
     else:
-        dst = _ask("5b) Dither strength (clean = fewer specks, full = more colour)",
-                   factory["dither_strength"], list(DITHER_STRENGTHS))
+        while True:
+            dst = _ask("5b) Dither strength, 0 to 100% (0 = no dots, 25 = few specks, "
+                       "75 = more colour, 100 = most dots)", factory["dither_strength"])
+            try:
+                dst = strength_text(dst)
+                break
+            except SystemExit as e:
+                print(f"  {e}")
 
     if n > 4:
         raise SystemExit("1 to 4 palettes.")
@@ -4059,6 +5517,11 @@ def do_emit(path, name, res, resp, n_arg=None):
     # written before the sliding 320x240 measurement existed.
     med = window_peak_of(np.array(im, np.uint8) & 0x0F)
     chosen = dict(chosen)
+    front = None
+    if chosen.get("front_indexed"):         # v2.19: plane A, an image of its own
+        front = Image.open(os.path.join(os.path.dirname(path), chosen["front_indexed"]))
+        med = two_plane_peak(np.array(im, np.uint8) & 0x0F,
+                             np.array(front, np.uint8) & 0x0F)
     chosen["window_tiles"] = med[0]
     chosen["window_x0"], chosen["window_y0"] = med[1] * 8, med[2] * 8
     chosen["window_x1"], chosen["window_y1"] = med[3] * 8, med[4] * 8
@@ -4068,6 +5531,8 @@ def do_emit(path, name, res, resp, n_arg=None):
     os.makedirs(res_dir, exist_ok=True)
     png = os.path.join(res_dir, f"{name}16.png")
     im.save(png)
+    if front is not None:
+        front.save(os.path.join(res_dir, f"{name}_front16.png"))
 
     pals = [np.asarray(p, np.uint8) for p in chosen["palettes"]]
     for i, pal in enumerate(pals):
@@ -4083,6 +5548,8 @@ def do_emit(path, name, res, resp, n_arg=None):
     for i in range(len(pals)):
         lines.append(f'PALETTE {name}_pal{i} "{name}_pal{i}.pal"')
     lines.append(f'IMAGE {name} "{name}16.png" BEST ALL')
+    if front is not None:
+        lines.append(f'IMAGE {name}_front "{name}_front16.png" BEST ALL')
     open(res, "w", encoding="utf-8", newline="\n").write("\n".join(lines) + "\n")
 
     c0 = np.asarray(pals[0][0], np.uint8)   # index 0: the shared backdrop
@@ -4111,7 +5578,11 @@ def do_emit(path, name, res, resp, n_arg=None):
                f"y={chosen.get('window_y0', 0)}..{chosen.get('window_y1', 0)} px "
                "(end exclusive)",
                f"- whole image: {chosen['tiles']} unique tiles"]
-    if resp_emit.get("cap_scope") == "view" and resp_emit.get("max_tiles"):
+    if front is not None:
+        report += [f"- two planes: {chosen['back_tiles']} tiles of the back image + "
+                   f"{chosen['front_tiles']} of the front one (its empty tile included)"]
+    if (resp_emit.get("cap_scope") == "view" and resp_emit.get("max_tiles")
+            and not (front is not None and resp_emit.get("cap_auto"))):
         dentro = chosen.get("window_tiles", 0) <= resp_emit["max_tiles"]
         report += [f"- tile cap: {resp_emit['max_tiles']} per 320x240 view — "
                    + ("respected in every window" if dentro else "NOT respected")]
@@ -4143,6 +5614,30 @@ def do_emit(path, name, res, resp, n_arg=None):
                    "finer than the 8x8 tiles.",
                    "- **Backdrop:** index 0 on a shadow tile shows the backdrop at half "
                    "brightness."]
+    if front is not None:
+        report += ["", "## two planes", "",
+                   f"This background uses BOTH planes: `{name}` on plane B (a complete "
+                   f"picture by itself) and `{name}_front` on plane A, over it. Where the "
+                   "front image has index 0 the back one shows, so a tile position can show "
+                   f"the colours of two palettes. {chosen['front_cells']} positions do it.",
+                   "",
+                   "- Both images use the same palettes.",
+                   "- Scroll the two planes by the same amount, always.",
+                   "- Plane A is taken: a HUD can go on the window plane or on sprites.",
+                   "- Empty tiles of the front image are low priority; the others have the "
+                   "priority of the tile behind them, so the shadow (when used) falls on "
+                   "both. Keep that if you edit the map.",
+                   f"- The tiles of the two images must be in video memory together: "
+                   f"{chosen.get('window_tiles', 0)} in the worst view. With this "
+                   f"plane size SGDK leaves room for {tile_room(*im.size)} below the "
+                   "maps, and the font (96 tiles) and the sprite engine take theirs "
+                   "from the end of that same room. For a game with sprites, type a "
+                   "tile cap in the Sweep: it counts the two planes."]
+        if chosen["tiles"] > tile_room(*im.size):
+            report.append(f"- WARNING: the whole picture has {chosen['tiles']} tiles, "
+                          "more than that. The code below loads all of them, so the "
+                          "maps are written over the last ones: use a lower tile cap "
+                          "or load the tiles as the picture scrolls.")
     # ---- the C side: plane A only, window off, free scroll on the pad
     img_w, img_h = im.size
     tiles_w, tiles_h = (img_w + 7) // 8, (img_h + 7) // 8
@@ -4152,8 +5647,10 @@ def do_emit(path, name, res, resp, n_arg=None):
 
     report += ["", "## C", "",
                f"{img_w}x{img_h} px = {tiles_w}x{tiles_h} tiles, plane {plane_w}x{plane_h}.",
-               "The image goes on plane A only: the window plane stays off and plane B "
-               "is left empty.", ""]
+               ("The back image goes on plane B and the front one on plane A; the "
+                "window plane stays off." if front is not None else
+                "The image goes on plane A only: the window plane stays off and plane B "
+                "is left empty."), ""]
     if max_sx or max_sy:
         pans = ([f"{max_sx} px across"] if max_sx else []) + \
                ([f"{max_sy} px down"] if max_sy else [])
@@ -4163,6 +5660,8 @@ def do_emit(path, name, res, resp, n_arg=None):
         report += [f"ATENCAO: {tiles_w}x{tiles_h} tiles do not fit one plane (at most "
                    "64x64 tiles = 512x512 px). Split or resize the image.", ""]
     report += ["```c", f"extern const Image {name};"]
+    if front is not None:
+        report.append(f"extern const Image {name}_front;")
     for i in range(len(pals)):
         report.append(f"extern const Palette {name}_pal{i};")
     report += [
@@ -4191,11 +5690,19 @@ def do_emit(path, name, res, resp, n_arg=None):
         f"    VDP_setPlaneSize({plane_w}, {plane_h}, TRUE);",
         "    VDP_clearPlane(BG_A, TRUE);",
         "",
-        f"    VDP_drawImageEx(BG_A, &{name},",
+        f"    VDP_drawImageEx({'BG_A' if front is None else 'BG_B'}, &{name},",
         "                    TILE_ATTR_FULL(PAL0, FALSE, FALSE, FALSE, TILE_USER_INDEX),",
         "                    0, 0, FALSE, TRUE);",
-        "",
     ]
+    if front is not None:
+        report += [
+            "    // the second palette of the tiles that have two, over the back image",
+            f"    VDP_drawImageEx(BG_A, &{name}_front,",
+            "                    TILE_ATTR_FULL(PAL0, FALSE, FALSE, FALSE,",
+            f"                                   TILE_USER_INDEX + {name}.tileset->numTile),",
+            "                    0, 0, FALSE, TRUE);",
+        ]
+    report.append("")
     for i in range(len(pals)):
         report.append(f"    PAL_setPalette(PAL{i}, {name}_pal{i}.data, DMA);")
     shadow_rows = chosen.get("shadow_rows")
@@ -4238,6 +5745,11 @@ def do_emit(path, name, res, resp, n_arg=None):
         "        // camera only pans right when the value is negative",
         "        VDP_setHorizontalScroll(BG_A, -sx);",
         "        VDP_setVerticalScroll(BG_A, sy);",
+    ]
+    if front is not None:
+        report += ["        VDP_setHorizontalScroll(BG_B, -sx);",
+                   "        VDP_setVerticalScroll(BG_B, sy);"]
+    report += [
         "",
         "        SYS_doVBlankProcess();",
         "    }",
@@ -4252,6 +5764,9 @@ def do_emit(path, name, res, resp, n_arg=None):
                f"is the same everywhere: #{int(c0[0]):02X}{int(c0[1]):02X}{int(c0[2]):02X}"
                f" (CRAM 0x{vdp:04X}); indices 1-15 are the palette's own 15 colours.",
                f"- `{name}.res` - rescomp resource.",
+               *([f"- `{name}_front16.png`, `{name}_front_map.json` - the image of plane "
+                  "A and its map, same format and same palettes."]
+                 if front is not None else []),
                f"- `{name}_map.json` - palette and normal/shadow for every tile "
                "position (row-major). The same drawing may be normal in one place "
                "and shadow in another, so this is per position.",
@@ -4296,6 +5811,18 @@ def do_emit(path, name, res, resp, n_arg=None):
         with open(mapa_path, "w", encoding="utf-8") as f:
             json.dump(mapa, f, ensure_ascii=False, indent=1)
         show_link("map", mapa_path)
+        if front is not None:
+            used = "".join(chosen["front_used"])
+            mapa2 = dict(mapa, image=f"{name}_front", back=name,
+                         pal="".join(str(int(v)) for row in chosen["front_pal"] for v in row),
+                         shadow="".join("1" if s == "1" and o == "1" else "0"
+                                        for s, o in zip(sh_flat, used)),
+                         used=used,
+                         note=mapa["note"] + " This is plane A, over the image in 'back'; "
+                         "'used' is 1 where the tile has something drawn.")
+            with open(os.path.join(res_dir, f"{name}_front_map.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(mapa2, f, ensure_ascii=False, indent=1)
 
     # the RGB preview of the chosen sample, next to the export
     prev = os.path.join(os.path.dirname(path), chosen.get("image", ""))
@@ -5109,6 +6636,287 @@ def selftest():
     print(f"ok {ok}: a strip with an all-transparent bottom converts (dE "
           f"{bs['de_mean']:.2f}); backdrop only gives backdrop palettes")
 
+    # 35. v2.18 regions: nothing marked changes nothing; a region painted
+    # without dither gets the plain nearest colour; the shadow rules hold;
+    # the file keeps the marks.
+    yy3, xx3 = np.mgrid[0:32, 0:32]
+    img3 = np.stack([30 + 6 * yy3, 40 + 5 * xx3, 120 + 3 * yy3], 2).clip(0, 255).astype(np.uint8)
+    rr3 = dict(palettes=2, palette_file=None, transparency=True, dithering="floyd",
+               dither_strength="balanced", cap_scope="image", key=None, mode="normal")
+    ps3, _, _ = optimize_palettes(img3, rr3, 0, rounds=1)
+    o1 = palette_options(img3, ps3, rr3)
+    zero = region_resp(np.zeros((32, 32), np.uint8), [{"name": "a", "dithering": "none"}])
+    o2 = palette_options(img3, ps3, dict(rr3, regions=zero))
+    assert all((x[0] == y[0]).all() and np.array_equal(x[1], y[1]) and np.array_equal(x[2], y[2])
+               for x, y in zip(o1, o2)), "unmarked regions changed the result"
+    m3 = np.zeros((32, 32), np.uint8)
+    m3[:16] = 1
+    reg3 = region_resp(m3, [{"name": "sky", "dithering": "none"}])
+    o3 = palette_options(img3, ps3, dict(rr3, regions=reg3))
+    on = palette_options(img3, ps3, dict(rr3, dithering="none"))
+    assert all((x[0][:16] == y[0][:16]).all() for x, y in zip(o3, on)), "region not plain"
+    assert any((x[0][16:] != y[0][16:]).any() for x, y in zip(o3, on)), "rest lost its dither"
+    assert uses_dither(dict(rr3, dithering="none", regions=region_resp(
+        m3, [{"name": "g", "dithering": "floyd"}])))
+    dark3 = (img3 // 3).astype(np.uint8)
+    m4 = np.zeros((32, 32), np.uint8)
+    m4[:, :16] = 1
+    m4[:, 16:] = 2
+    reg4 = region_resp(m4, [{"name": "a", "shadow": "always"}, {"name": "b", "shadow": "never"}])
+    rs4 = dict(rr3, mode="shadow", dithering="none", regions=reg4)
+    ps4, _, _ = optimize_palettes(dark3, rs4, 0, rounds=1)
+    b4 = build(dark3, ps4, rs4)
+    sm4 = b4["shadow_mask"]
+    assert sm4 is not None and sm4[:, :2].all() and not sm4[:, 2:].any(), sm4
+    mt = np.zeros((16, 16), np.uint8)
+    mt[:5, :8] = 2          # 40 of the 64 pixels of the first tile
+    mt[8:, 8:] = 1
+    assert region_tiles(mt).tolist() == [[2, 0], [0, 1]], region_tiles(mt)
+    assert mask_resize(mt, (32, 32))[8, 4] == 2 and mask_pad(mt, (24, 16)).shape == (24, 16)
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        pth = os.path.join(td, "x.regions.json")
+        save_regions(pth, mt, [{"name": "a"}, {"name": "b", "dithering": "ordered4",
+                                               "solid": 0.8, "shadow": "never"}])
+        back = load_regions(pth)
+        assert np.array_equal(back["mask"], mt) and back["recipes"][1]["solid"] == 0.8
+    try:
+        region_recipe({"name": "x", "dithering": "zigzag"})
+        raise AssertionError("bad dither accepted")
+    except SystemExit:
+        pass
+    ok += 1
+    print(f"ok {ok}: regions - unmarked = no change, a plain region is plain, "
+          f"never/always shadow hold, the file keeps the marks")
+
+    # 36. v2.19 second plane: off = no change; a tile with the colours of two
+    # palettes is drawn whole; the layers show what the picture says; the cap
+    # holds for both planes; shadow is shared by the two tiles of a cell.
+    rng6 = np.random.default_rng(5)
+    reds = np.array([[36 * i, 0, 0] for i in range(1, 8)], float)
+    blues = np.array([[0, 36 * i, 255] for i in range(0, 8)], float)
+    cols6 = snap_md(np.vstack([reds, blues]).reshape(1, -1, 3))[0]
+    greens = snap_md(np.array([[255, 36 * i, 36 * j] for i in range(0, 8)
+                               for j in (0, 4)], float).reshape(1, -1, 3))[0][:15]
+    pa, pb = np.unique(cols6, axis=0)[:15], np.unique(greens, axis=0)[:15]
+    art6 = np.zeros((64, 64, 3), np.uint8)
+    pick_a = pa[rng6.integers(len(pa), size=(64, 64))]
+    pick_b = pb[rng6.integers(len(pb), size=(64, 64))]
+    art6[:] = pick_a
+    art6[:, 32:] = pick_b[:, 32:]
+    art6[24:40] = np.where(rng6.random((16, 64, 1)) < 0.5, pick_a[24:40], pick_b[24:40])
+    r6 = dict(palettes=2, palette_file=None, transparency=True, dithering="none",
+              dither_strength="balanced", cap_scope="image", key=None, mode="normal")
+    key6 = np.zeros((1, 3), np.uint8)
+    fix6 = [np.vstack([key6, np.resize(p, (15, 3))]).astype(np.uint8) for p in (pa, pb)]
+    assert second_build(art6, fix6, r6) is None and second_prices(r6, art6, 2) is None
+    assert second_prices(dict(r6, second=0.5), art6, 1) is None
+    b6 = second_build(art6, fix6, dict(r6, second=0.5))
+    eff6 = np.asarray(fix6, np.uint8)
+    assert (eff6[b6["rows_both"], b6["idx_both"]] == art6).all(), "two palettes not exact"
+    assert b6["front_cells"] == 16, b6["front_cells"]
+    low6 = np.where(b6["front"] > 0, b6["front"], b6["idx"])
+    assert (low6 == b6["idx_both"]).all() and (b6["idx"] > 0).all()
+    for cap6 in (70, 60, 40):
+        c6 = second_build(art6, fix6, dict(r6, second=0.5), vq=cap6)
+        if c6 is not None:
+            assert two_plane_peak(c6["idx"], c6["front"], "image")[0] <= cap6
+    assert tile_room(320, 224) == 1520 and tile_room(512, 512) == 1328
+    room = globals()["tile_room"]
+    globals()["tile_room"] = lambda w, h: 70       # automatic: no more than fits
+    try:
+        a6 = second_build(art6, fix6, dict(r6, second=0.5, cap_auto=True), vq=64)
+    finally:
+        globals()["tile_room"] = room
+    assert a6 and two_plane_peak(a6["idx"], a6["front"], "image")[0] <= 70
+    reg6 = np.zeros((64, 64), np.uint8)
+    reg6[:, :32] = 1
+    s6 = second_build(art6, fix6, dict(r6, regions=region_resp(
+        reg6, [{"name": "left", "second": 0.5}])))
+    assert s6["front_cells"] == 8 and not (s6["front"][:, 32:] > 0).any()
+    dark6 = (art6 // 2).astype(np.uint8)
+    rs6 = dict(r6, mode="shadow", second=1.0)
+    p6, _, _ = optimize_palettes(dark6, rs6, 0, rounds=1)
+    d6 = second_build(dark6, p6, rs6)
+    if d6 is not None:
+        on6 = d6["front"] > 0
+        assert ((d6["rows_both"][on6] >= 2)
+                == np.repeat(np.repeat(d6["tile_pal_eff"], 8, 0), 8, 1)[on6].__ge__(2)).all()
+    ok += 1
+    print(f"ok {ok}: second plane - off changes nothing, a tile of two palettes is exact, "
+          "the cap counts both planes, a region may use it alone")
+
+    # 37. v2.19 fine palette search: off = the same palettes; on = never a
+    # worse picture by what it is judged by, with dots and without, and the
+    # same seed gives the same palettes; the backdrop stays out of the search.
+    rng7 = np.random.default_rng(11)
+    art7 = np.zeros((64, 64, 3), np.uint8)
+    for ty in range(8):
+        for tx in range(8):
+            two7 = rng7.integers(0, 256, (2, 3))
+            mix7 = rng7.random((8, 8, 1))
+            art7[ty * 8:ty * 8 + 8, tx * 8:tx * 8 + 8] = two7[0] * mix7 + two7[1] * (1 - mix7)
+    for dith, mode in (("none", "normal"), ("ordered4", "normal"), ("none", "shadow")):
+        r7 = dict(palettes=2, palette_file=None, transparency=True, dithering=dith,
+                  dither_strength="balanced", cap_scope="image", key=None, mode=mode)
+        u7 = optimize_palettes(art7, r7, 0, rounds=1)
+        o7 = optimize_palettes(art7, dict(r7, fine=False), 0, rounds=1)
+        assert all(np.array_equal(a, b) for a, b in zip(u7[0], o7[0]))
+        f7 = optimize_palettes(art7, dict(r7, fine=True), 0, rounds=1)
+        g7 = optimize_palettes(art7, dict(r7, fine=True), 0, rounds=1)
+        assert all(np.array_equal(a, b) for a, b in zip(f7[0], g7[0])), "fine not stable"
+
+        def seen7(res):
+            if dith == "none":
+                return assign_palettes(art7, res[0], r7)[2]
+            rows = np.repeat(np.repeat(np.asarray(res[2]), 8, 0), 8, 1)
+            return percebido(art7, np.asarray(eff_pals(res[0], r7), np.uint8)[rows, res[1]])
+        assert seen7(f7) <= seen7(u7) + 1e-6, (dith, mode, seen7(f7), seen7(u7))
+    hole7 = np.zeros((64, 64), bool)
+    hole7[:, :4] = True
+    art7b = art7.copy()
+    art7b[hole7] = (255, 0, 255)
+    for around in ("picture", "tile"):
+        a7 = more_contrast(art7b, hole7, around, 1.0)
+        assert np.abs(a7.astype(int) - art7b).max() <= 1
+        art7c = art7b.copy()
+        art7c[hole7] = (0, 255, 0)
+        assert np.array_equal(more_contrast(art7b, hole7, around, 1.5)[~hole7],
+                              more_contrast(art7c, hole7, around, 1.5)[~hole7])
+    ok += 1
+    print(f"ok {ok}: fine palette search - off changes nothing, on is never worse, "
+          f"the same seed gives the same palettes")
+
+    # 38. test build, the new palette search: off = the same palettes; on =
+    # never worse by what the gallery shows (mean error, or the error the eye
+    # sees with dots), the same seed gives the same palettes, and the order
+    # step only reorders (same colours per palette, backdrop at index 0).
+    for dith, mode in (("none", "normal"), ("ordered4", "normal"), ("none", "shadow")):
+        r8 = dict(palettes=3, palette_file=None, transparency=True, dithering=dith,
+                  dither_strength="balanced", cap_scope="image", key=None, mode=mode)
+        u8 = optimize_palettes(art7, r8, 0, rounds=1)
+        o8 = optimize_palettes(art7, dict(r8, learn=False), 0, rounds=1)
+        l8 = optimize_palettes(art7, dict(r8, learn=True), 0, rounds=1)
+        m8 = optimize_palettes(art7, dict(r8, learn=True), 0, rounds=1)
+        assert all(np.array_equal(a, b) for a, b in zip(l8[0], m8[0])), "new search not stable"
+        # v2.21: the new search is the default
+        assert all(np.array_equal(a, b) for a, b in zip(u8[0], l8[0])), "default is not the new search"
+
+        def seen8(res):
+            shown = np.asarray(eff_pals(res[0], r8), np.uint8)[_up8(np.asarray(res[2])), res[1]]
+            if dith == "none":
+                return metrics(art7.reshape(-1, 3), shown.reshape(-1, 3))["de_mean"]
+            return percebido(art7, shown)
+        assert seen8(l8) <= seen8(o8) + 1e-6, (dith, mode, seen8(l8), seen8(o8))
+    pal8 = [np.vstack([[[9, 9, 9]], MD_GRID_RGB[np.random.default_rng(s).choice(
+        512, 15, replace=False)]]).astype(np.uint8) for s in range(4)]
+    ord8 = learn_order(pal8)
+    key8 = lambda p: sorted(map(tuple, np.asarray(p).tolist()))   # noqa: E731
+    assert sorted(key8(p) for p in ord8) == sorted(key8(p) for p in pal8)
+    assert all(tuple(p[0]) == (9, 9, 9) for p in ord8)
+    ok += 1
+    print(f"ok {ok}: palette search - off changes nothing, on is never "
+          f"worse, the same seed gives the same palettes, the order only reorders")
+
+    # 39. test build, the colour measure of the online quantizer: it goes and
+    # comes back to Lab exactly, its palettes stay on the MD grid, and a
+    # palette search with it runs.
+    lab9 = MD_GRID_LAB.copy()
+    set_color_space("rgb241")
+    try:
+        g9 = MD_GRID_RGB.astype(np.uint8)
+        assert np.array_equal(lab_to_rgb(rgb_to_lab(g9)), g9)
+        d9 = rgb_to_lab(np.array([[10.0, 20.0, 30.0]])) - rgb_to_lab(np.array([[0.0, 0.0, 0.0]]))
+        assert abs((d9 ** 2).sum() - RGB241_K ** 2 * (2 * 100 + 4 * 400 + 900)) < 1e-6
+        p9 = optimize_palettes(art7, dict(palettes=2, palette_file=None, transparency=True,
+                                          dithering="none", dither_strength="balanced",
+                                          cap_scope="image", key=None, mode="normal"),
+                               0, rounds=1)[0]
+        grid9 = {tuple(c) for c in MD_GRID_RGB.astype(int).tolist()}
+        assert all(tuple(int(v) for v in c) in grid9 for p in p9 for c in p[1:])
+        # set weights: only the ratio counts, 2-4-1 is the old scale exactly,
+        # any set goes and comes back exactly, a wrong set is refused
+        s241 = RGB_SCALE.copy()
+        assert np.array_equal(s241, RGB241_W * RGB241_K)
+        assert set_color_space("rgb:4-8-2") == "rgb:4-8-2" and np.allclose(RGB_SCALE, s241)
+        assert set_color_space("3/6/1") == "rgb:3-6-1"
+        assert np.array_equal(lab_to_rgb(rgb_to_lab(g9)), g9)
+        assert abs((RGB_SCALE ** 2).sum() - (s241 ** 2).sum()) < 1e-9
+        for bad9 in ("2-4", "2-0-1", "a-b-c", "2-4-1-1"):
+            try:
+                parse_rgb_weights(bad9)
+                raise AssertionError(bad9)
+            except SystemExit:
+                pass
+    finally:
+        set_color_space("lab")
+    assert np.array_equal(MD_GRID_LAB, lab9) and color_space() == "lab"
+    ok += 1
+    print(f"ok {ok}: RGB 2-4-1 colour measure - exact round trip, palettes on "
+          f"the MD grid, back to Lab afterwards")
+
+    # 40. pattern dithers: on a grey ramp with black and white, the 4-pick ones
+    # draw the 25% and 50% tones where they belong, horizontal fills rows,
+    # vertical fills columns, an exact palette colour stays solid, the checker
+    # of the online measure orders by real lightness, and both measures run.
+    g0 = np.repeat(np.linspace(0, 255, 64)[None, :], 16, 0)
+    ramp0 = np.stack([g0, g0, g0], -1).astype(np.uint8)
+    bw0 = np.array([[0, 0, 0], [255, 255, 255]], np.uint8)
+    for space0 in ("lab", "rgb241"):
+        set_color_space(space0)
+        try:
+            lab0, pal0 = rgb_to_lab(ramp0.reshape(-1, 3)), rgb_to_lab(bw0)
+            for mode0 in PATTERN_CELLS:
+                i0, e0 = _paint_lab_err(lab0, pal0, (16, 64), mode0, "balanced")
+                assert i0[:, 0].max() == 0 and i0[:, -1].min() == 1     # pure ends solid
+                share0 = i0.mean(0)
+                assert np.all(np.diff(share0[::8]) >= -0.26)            # climbs with the ramp
+                assert set(i0[:, 26:38].ravel().tolist()) == {0, 1}     # mid grey is mixed
+                if mode0.startswith("horizontal"):
+                    assert len(set(i0[0::2, 20:44].ravel().tolist())) <= 2
+                    assert (i0[1::2] >= i0[0::2]).all()                 # light rows below
+                if mode0.startswith("vertical"):
+                    assert (i0[:, 1::2] >= i0[:, 0::2]).all()           # light columns right
+            # ordered2 with the online measure: darker colour on even x + y
+            c0 = _checker_mix(rgb_to_lab(np.full((4, 3), 120, np.uint8)),
+                              rgb_to_lab(np.array([[40, 200, 40], [200, 40, 200]], np.uint8)),
+                              (2, 2))[0]
+            dark0 = int(np.argmin(true_lab(np.array([[40, 200, 40], [200, 40, 200]],
+                                                    np.float64))[:, 0]))
+            assert c0[0, 0] == dark0 or (c0 == c0[0, 0]).all()
+        finally:
+            set_color_space("lab")
+    ok += 1
+    print(f"ok {ok}: pattern dithers - tones in place, rows and columns, solid ends, "
+          f"checker ordered by real lightness in both colour measures")
+
+    # 41. dither strength in %: the old names are 25/50/75 exactly, 0% draws
+    # no dots, 100% draws more than 75%, wrong values are refused.
+    assert parse_strengths("clean, balanced,full,50, 62.5%") == ["25", "50", "75", "62.5"]
+    for bad1 in ("-1", "101", "strong", ""):
+        try:
+            parse_strengths(bad1)
+            raise AssertionError(bad1)
+        except SystemExit:
+            pass
+    rgb1 = (np.random.default_rng(41).random((32, 48, 3)) * 255).astype(np.uint8)
+    pal1 = MD_GRID_RGB[::37][:15].astype(np.uint8)
+    lab1, lp1 = rgb_to_lab(rgb1.reshape(-1, 3)), rgb_to_lab(pal1)
+    near1 = _paint_lab_err(lab1, lp1, (32, 48), "none")[0]
+    for mode1 in DITHERS[1:]:
+        for name1, pct1 in DITHER_PRESETS.items():
+            a1 = _paint_lab_err(lab1, lp1, (32, 48), mode1, name1)
+            b1 = _paint_lab_err(lab1, lp1, (32, 48), mode1, pct1)
+            assert np.array_equal(a1[0], b1[0]) and np.array_equal(a1[1], b1[1])
+        assert np.array_equal(_paint_lab_err(lab1, lp1, (32, 48), mode1, 0)[0], near1)
+    for mode1 in ("floyd", "diagonal4", "ordered2"):
+        d75 = (_paint_lab_err(lab1, lp1, (32, 48), mode1, 75)[0] != near1).mean()
+        d100 = (_paint_lab_err(lab1, lp1, (32, 48), mode1, 100)[0] != near1).mean()
+        assert d100 >= d75, (mode1, d75, d100)
+    ok += 1
+    print(f"ok {ok}: dither strength in % - clean/balanced/full are 25/50/75 exactly, "
+          f"0% draws no dots, 100% draws more than 75%")
+
     print(f"\n{ok}/{ok} tests passed")
     return 0
 
@@ -5184,7 +6992,7 @@ def main():
         p.add_argument("--shadow-edges", choices=("clean", "dotted"),
                        help="shadow: flat dark areas ringed by bright detail go normal "
                             "on one solid colour (clean, default) or keep the shadow "
-                            "and a dotted border (dotted, old way)")
+                            "and a dotted border (dotted)")
         p.add_argument("--shadow-contours", choices=("on", "off"),
                        help="shadow: a flat shape with a sharp outline (a door) is never "
                             "split between normal and shadow tiles; dark ones go shadow "
@@ -5195,7 +7003,8 @@ def main():
                        help="where the backdrop colour (index 0 of every palette) comes from")
         p.add_argument("--backdrop-color", help="RRGGBB when --backdrop color")
         p.add_argument("--dithering", choices=DITHERS)
-        p.add_argument("--dither-strength", choices=list(DITHER_STRENGTHS))
+        p.add_argument("--dither-strength",
+                       help="0 to 100 (%%): 0 = no dots, 50 = medium, 100 = most dots")
         p.add_argument("--gain", default="auto")
         p.add_argument("--brightness", type=float, default=0.0)
         p.add_argument("--no-pad", action="store_true",

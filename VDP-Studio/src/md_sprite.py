@@ -667,7 +667,7 @@ def cmd_run(a):
     md.set_solid_pref(getattr(a, "solid", None))
     md.set_grey_mode(bool(getattr(a, "grey", False)))
     dithers = _csv(a.dithering, md.DITHERS, "--dithering")
-    strengths = _csv(a.dither_strength, tuple(md.DITHER_STRENGTHS), "--dither-strength")
+    strengths = md.parse_strengths(a.dither_strength)
     if a.frames not in FRAMES:
         raise SystemExit(f"--frames: {', '.join(FRAMES)}")
     if a.anchor not in ANCHORS:
@@ -756,7 +756,7 @@ def cmd_run(a):
 
     specs = []
     for d in dithers:
-        for s in (["full"] if d == "none" else strengths):
+        for s in (["75"] if d == "none" else strengths):
             specs.append((d, s))
     variants = []
     for d, s in specs:
@@ -1119,11 +1119,11 @@ def selftest():
         print(f"ok {ok}: {meta['palette_colours']} colours, the locked red kept, 14 and 15 "
               "never used")
         fl = {v["stem"]: v["flicker"] for v in meta["variants"]}
-        assert fl["none"] == 0.0 and fl["ordered2_balanced"] == 0.0, fl
+        assert fl["none"] == 0.0 and fl["ordered2_50"] == 0.0, fl
         ok += 1
         print(f"ok {ok}: no flicker where the picture stands still (none, ordered2); "
-              f"floyd {100 * fl['floyd_balanced']:.1f}%")
-        res_dir = export_variant(a.actual_out, "ordered2_balanced", "ball",
+              f"floyd {100 * fl['floyd_50']:.1f}%")
+        res_dir = export_variant(a.actual_out, "ordered2_50", "ball",
                                  os.path.join(tmp, "res"), log=lambda *x: None)
         res = open(os.path.join(res_dir, "ball.res"), encoding="utf-8").read().strip()
         assert res == f'SPRITE ball "ball.png" {fw // 8} {fh // 8} NONE 6', res
@@ -1176,8 +1176,9 @@ def add_run_args(p):
     p.add_argument("--name", help="sprite name in the C code (default: the first animation)")
     p.add_argument("--dithering", default=DEFAULT_DITHERS,
                    help=f"comma list of {', '.join(md.DITHERS)} (default {DEFAULT_DITHERS})")
-    p.add_argument("--dither-strength", default="balanced",
-                   help="comma list of clean, balanced, full")
+    p.add_argument("--dither-strength", default="50",
+                   help="comma list of percentages, 0 to 100: 0 = no dots, 50 = medium, 100 = most dots "
+                        "(default 50)")
     p.add_argument("--frames", choices=FRAMES, default="trim",
                    help="trim (default): one size that holds the character in every "
                         "frame; keep: the canvas, grown to multiples of 8")
@@ -1238,7 +1239,7 @@ def main():
     sub.add_parser("selftest").set_defaults(func=lambda a: selftest())
     try:
         if len(sys.argv) == 1 and md._interativo():
-            print("MD Background Tools - sprite converter (console)\n")
+            print("VDP Studio - sprite converter (console)\n")
             print("Drag a FOLDER of frames (or a sprite run folder, to export) into "
                   "this window and press Enter.")
             path = input("> ").strip().strip('"')

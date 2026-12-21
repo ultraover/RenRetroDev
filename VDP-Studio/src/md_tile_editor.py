@@ -129,13 +129,24 @@ class TileDoc:
         if os.path.isfile(self.map_path):
             with open(self.map_path, encoding="utf-8") as f:
                 self.map = json.load(f)
+        # v2.19: name_front is plane A of an export with two planes. It shares
+        # the palettes of the back image, and its empty tiles are always low
+        # priority: they say nothing about the shadow.
+        self.pal_name = self.name
+        back = self.name[:-len("_front")] if self.name.endswith("_front") else None
+        self.is_front = bool(back) and os.path.isfile(
+            os.path.join(self.folder, f"{back}16.png"))
+        if self.is_front:
+            self.pal_name = back
         prio_low = (self.raw & 0x80) == 0
+        if self.is_front:
+            prio_low = prio_low & np.repeat(np.repeat(self._drawn(), 8, 0), 8, 1)
         # the game turns shadow/highlight on when the export used shadow
         self.shadow_mode = bool(prio_low.any()) or "1" in str(self.map.get("shadow", ""))
         # the palettes the game loads: name_pal0.pal, name_pal1.pal, ...
         self.pal_files = []
         while len(self.pal_files) < 4:
-            f = os.path.join(self.folder, f"{self.name}_pal{len(self.pal_files)}.pal")
+            f = os.path.join(self.folder, f"{self.pal_name}_pal{len(self.pal_files)}.pal")
             if not os.path.isfile(f):
                 break
             self.pal_files.append(f)
@@ -149,6 +160,34 @@ class TileDoc:
         self.dirty = False
         self.clipboard = None
         self.start_counts = self.counts()
+
+    def _drawn(self):
+        """(nh, nw) True where the tile has some colour."""
+        h, w = self.raw.shape
+        return ((self.raw & 0x0F) > 0).reshape(h // 8, 8, w // 8, 8).any(axis=(1, 3))
+
+    def both_planes(self):
+        """What the game shows with the other plane of the export, or this
+        image alone when it has only one."""
+        if self.is_front:
+            other = os.path.join(self.folder, f"{self.pal_name}16.png")
+        else:
+            other = os.path.join(self.folder, f"{self.name}_front16.png")
+        mine = self.render()
+        if not os.path.isfile(other):
+            return mine
+        raw = np.array(Image.open(other), np.uint8)
+        if raw.shape != self.raw.shape:
+            return mine
+        rgb = self.flat[raw].copy()
+        if self.shadow_mode:
+            low = (raw & 0x80) == 0
+            rgb[low] = self.shadow_lut[raw[low]]
+        front, top, under = ((self.raw, mine, rgb) if self.is_front else (raw, rgb, mine))
+        out = under.copy()
+        on = (front & 0x0F) > 0
+        out[on] = top[on]
+        return out
 
     # ---------------- geometry
     def tile_block(self, x0, y0, x1, y1):
@@ -491,6 +530,9 @@ class TileDoc:
         high = self.priority_tiles()
         pal = self.tile_palettes()
         mapa = dict(self.map)
+        drawn = self._drawn()
+        if self.is_front:
+            mapa["used"] = "".join("1" if v else "0" for v in drawn.reshape(-1))
         if "backdrop_rgb" in mapa or self.palette_changed():
             c0 = self.flat[0]
             lv = md_levels(c0)
@@ -501,8 +543,9 @@ class TileDoc:
             "image": self.map.get("image", self.name),
             "tile_w": self.nw, "tile_h": self.nh,
             "pal": "".join(str(int(v)) for v in pal.reshape(-1)),
-            "shadow": "".join("1" if (self.shadow_mode and not v) else "0"
-                              for v in high.reshape(-1)),
+            "shadow": "".join("1" if (self.shadow_mode and not v
+                                      and (d or not self.is_front)) else "0"
+                              for v, d in zip(high.reshape(-1), drawn.reshape(-1))),
             "priority": "".join("1" if v else "0" for v in high.reshape(-1)),
             "edited": "tile editor: positions, palettes and priorities as saved",
         })
@@ -510,8 +553,8 @@ class TileDoc:
         with open(self.map_path, "w", encoding="utf-8") as f:
             json.dump(mapa, f, ensure_ascii=False, indent=1)
         self.map = mapa
-        Image.fromarray(self.render()).save(
-            os.path.join(self.folder, f"{self.name}_preview.png"))
+        Image.fromarray(self.both_planes()).save(
+            os.path.join(self.folder, f"{self.pal_name}_preview.png"))
         self.dirty = False
         return orig
 
@@ -520,11 +563,11 @@ class TileDoc:
         time keeps name_palN.orig.pal); the number of colours of each file
         stays."""
         for p in range(self.pal_count):
-            path = os.path.join(self.folder, f"{self.name}_pal{p}.pal")
+            path = os.path.join(self.folder, f"{self.pal_name}_pal{p}.pal")
             n = 16
             if os.path.isfile(path):
                 n = len(read_pal(path)) or 16
-                orig = os.path.join(self.folder, f"{self.name}_pal{p}.orig.pal")
+                orig = os.path.join(self.folder, f"{self.pal_name}_pal{p}.orig.pal")
                 if not os.path.exists(orig):
                     shutil.copyfile(path, orig)
             with open(path, "w", encoding="ascii", newline="") as f:
@@ -545,6 +588,7 @@ def build_window_classes():
                                    QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox,
                                    QPushButton, QRadioButton, QScrollArea, QTableWidget,
                                    QTableWidgetItem, QVBoxLayout, QWidget)
+    from ui_style import BAD, TOOL_STYLE
 
     USE_SAME = QColor(0, 220, 255)       # another place with the same drawing
     USE_MIRROR = QColor(255, 90, 230)    # ... shown mirrored
@@ -736,8 +780,8 @@ def build_window_classes():
             c = self.CELL
             doc, tile = self.pw.win.doc, self.pw.tile
             if doc is None or tile is None:
-                p.fillRect(self.rect(), QColor(40, 40, 40))
-                p.setPen(QColor(200, 200, 200))
+                p.fillRect(self.rect(), QColor("#101216"))
+                p.setPen(QColor("#8a93a6"))
                 p.drawText(self.rect(), Qt.AlignCenter, "select one tile")
                 p.end()
                 return
@@ -762,8 +806,11 @@ def build_window_classes():
             self.tile = None
             self.colour = 1
             self.setWindowTitle("Tile pixels")
+            self.setStyleSheet(TOOL_STYLE)
             lay = QVBoxLayout(self)
+            lay.setContentsMargins(14, 10, 14, 10)
             self.lb_tile = QLabel("")
+            self.lb_tile.setObjectName("field")
             lay.addWidget(self.lb_tile)
             self.grid = PixelGrid(self)
             lay.addWidget(self.grid, 0, Qt.AlignHCenter)
@@ -795,7 +842,7 @@ def build_window_classes():
             hint = QLabel("Left click or drag: paint · right click: pick · "
                           "Ctrl+Z / Ctrl+Y: undo / redo · Save in the editor window")
             hint.setWordWrap(True)
-            hint.setStyleSheet("color:#888")
+            hint.setObjectName("hint")
             lay.addWidget(hint)
             for seq, slot in (("Ctrl+Z", win.undo), ("Ctrl+Y", win.redo),
                               ("Ctrl+Shift+Z", win.redo), ("Ctrl+S", win.save)):
@@ -829,9 +876,9 @@ def build_window_classes():
             for i, (b, c) in enumerate(zip(self.swatches, doc.palette_rgb(tx, ty))):
                 r, g, bl = (int(v) for v in c)
                 ink = "#000" if 0.299 * r + 0.587 * g + 0.114 * bl > 128 else "#fff"
-                border = "3px solid #ffd800" if i == self.colour else "1px solid #555"
+                border = "3px solid #ffd800" if i == self.colour else "1px solid #3a404c"
                 b.setStyleSheet(f"QPushButton{{background:rgb({r},{g},{bl});color:{ink};"
-                                f"border:{border}}}")
+                                f"border:{border};border-radius:3px;padding:0}}")
             uses = doc.occurrences(tx, ty)
             mirrored = sum(1 for u in uses if u[2])
             n = len(uses)
@@ -952,7 +999,10 @@ def build_window_classes():
             self.win = win
             self.sel = None              # (pal, i); i 0 is the backdrop
             self.setWindowTitle("Palettes")
+            self.setStyleSheet(TOOL_STYLE)
             root = QHBoxLayout(self)
+            root.setContentsMargins(14, 10, 14, 10)
+            root.setSpacing(12)
             left = QVBoxLayout()
             root.addLayout(left)
 
@@ -1009,7 +1059,7 @@ def build_window_classes():
                           "down. Yellow frame: the colour now. Dot: colours this palette "
                           "already has. Click a colour to use it (Ctrl+Z undoes).")
             hint.setWordWrap(True)
-            hint.setStyleSheet("color:#888")
+            hint.setObjectName("hint")
             bl.addWidget(hint)
             left.addWidget(box)
             left.addStretch(1)
@@ -1038,13 +1088,13 @@ def build_window_classes():
             tip = QLabel("Click a column title to sort (most or least used). Colour 0 is "
                          "the backdrop: every palette shows it, so it is one row.")
             tip.setWordWrap(True)
-            tip.setStyleSheet("color:#888")
+            tip.setObjectName("hint")
             right.addWidget(tip)
 
             for seq, slot in (("Ctrl+Z", win.undo), ("Ctrl+Y", win.redo),
                               ("Ctrl+Shift+Z", win.redo), ("Ctrl+S", win.save)):
                 QShortcut(QKeySequence(seq), self, activated=slot)
-            self.resize(1180, 640)
+            self.resize(1370, 680)
 
         # ---------------- helpers
         def shown(self, rgb):
@@ -1105,9 +1155,9 @@ def build_window_classes():
                     sel = self.sel is not None and (self.sel == (p, i) or
                                                      (i == 0 and self.sel[1] == 0))
                     border = "3px solid #ffd800" if sel else (
-                        "1px dashed #f44" if r["px"] == 0 else "1px solid #555")
+                        f"1px dashed {BAD}" if r["px"] == 0 else "1px solid #3a404c")
                     b.setStyleSheet(f"QPushButton{{background:{hexc(c)};color:{ink_of(c)};"
-                                    f"border:{border}}}")
+                                    f"border:{border};border-radius:3px;padding:0}}")
                     b.setToolTip(f"palette {p} colour {i} · {hexc(doc.palette_colour(p, i))}"
                                  f" · {r['px']} px" + (" · backdrop" if i == 0 else ""))
             self.fill_table(stats, total_px)
@@ -1140,7 +1190,7 @@ def build_window_classes():
                            if x["pal"] == r["pal"] and x["i"] == r["i"])
                 use += f" · <b>{pos}º</b> most used of {len(rank)}"
             else:
-                use = "<b style='color:#e44'>not used anywhere in the image</b>"
+                use = f"<b style='color:{BAD}'>not used anywhere in the image</b>"
             self.lb_info.setText(
                 f"<b>{name}</b> · {hexc(c)} (levels R{lv[0]} G{lv[1]} B{lv[2]}) · on a "
                 f"shadow tile {hexc(shadow_palette(np.asarray(c, np.uint8)[None])[0])}"
@@ -1174,7 +1224,7 @@ def build_window_classes():
                 txt += ("<br><b>Least used:</b> " + ", ".join(
                     chip(r) + f" ({r['px']} px)" for r in low))
             if unused:
-                txt += ("<br><b style='color:#e44'>Not used:</b> "
+                txt += (f"<br><b style='color:{BAD}'>Not used:</b> "
                         + ", ".join(nm(r) for r in unused)
                         + " (free to give another colour)")
             self.lb_summary.setText(txt)
@@ -1191,6 +1241,7 @@ def build_window_classes():
                 c = self.shown(r["rgb"])
                 sw = QTableWidgetItem("")
                 sw.setBackground(QColor(*(int(v) for v in c)))
+                sw.setFlags(Qt.ItemIsEnabled)    # the selection never covers the colour
                 t.setItem(n, 0, sw)
                 key = (0 if p is None else p, r["i"])
                 pi = NumItem("all" if p is None else str(p), -1 if p is None else p)
@@ -1206,7 +1257,7 @@ def build_window_classes():
                 t.setItem(n, 7, NumItem(str(r["tiles"]), r["tiles"]))
                 if not r["px"]:
                     for col in range(1, 8):
-                        t.item(n, col).setForeground(QColor(230, 70, 70))
+                        t.item(n, col).setForeground(QColor(BAD))
                 if self.sel is not None and (key == self.sel or
                                              (r["i"] == 0 and self.sel[1] == 0)):
                     sel_row = sw
@@ -1223,27 +1274,43 @@ def build_window_classes():
     class EditorWindow(QMainWindow):
         def __init__(self, path=""):
             super().__init__()
-            self.setWindowTitle("MD Background Tools · Tile editor")
-            self.resize(1180, 820)
+            self.setWindowTitle("VDP Studio · Tile editor")
+            self.resize(1330, 880)
             self.setAcceptDrops(True)
             self.doc = None
+            self.setStyleSheet(TOOL_STYLE)
             central = QWidget()
             self.setCentralWidget(central)
             root = QVBoxLayout(central)
+            root.setContentsMargins(14, 10, 14, 10)
+            root.setSpacing(8)
 
             def button(text, slot, tip=""):
                 b = QPushButton(text)
+                b.setObjectName("tool")
                 b.clicked.connect(slot)
                 if tip:
                     b.setToolTip(tip)
                 return b
 
-            row = QHBoxLayout()
-            row.addWidget(button("Open…", self.open_dialog, "Ctrl+O · an export folder, "
-                                 "its res/ folder, a .res or a name16.png"))
+            head = QHBoxLayout()
+            title = QLabel("Tile editor")
+            title.setObjectName("title")
+            head.addWidget(title)
+            head.addSpacing(16)
+            self.lb_file = QLabel("")
+            self.lb_file.setObjectName("hint")
+            head.addWidget(self.lb_file, 1)
+            b = button("Open…", self.open_dialog, "Ctrl+O · an export folder, "
+                       "its res/ folder, a .res or a name16.png")
+            b.setObjectName("")
+            head.addWidget(b)
             self.bt_save = button("Save", self.save, "Ctrl+S")
-            row.addWidget(self.bt_save)
-            row.addSpacing(12)
+            self.bt_save.setObjectName("primary")
+            head.addWidget(self.bt_save)
+            root.addLayout(head)
+
+            row = QHBoxLayout()
             self.bt_undo = button("Undo", self.undo, "Ctrl+Z")
             self.bt_redo = button("Redo", self.redo, "Ctrl+Y")
             row.addWidget(self.bt_undo)
@@ -1261,6 +1328,7 @@ def build_window_classes():
                                  "E or double click · edit the pixels of the selected "
                                  "tile in a window of its own")
             self.bt_tpal = QPushButton("Tile palette ▾")
+            self.bt_tpal.setObjectName("tool")
             self.bt_tpal.setToolTip("Keys 0-3 · make the selected tile(s) use another of "
                                     "the palettes")
             self.menu_tpal = QMenu(self)
@@ -1330,11 +1398,12 @@ def build_window_classes():
             self.scroll = QScrollArea()
             self.scroll.setWidget(self.canvas)
             self.scroll.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-            self.scroll.setStyleSheet("QScrollArea{background:#202020}")
+            self.scroll.setObjectName("canvas")
             root.addWidget(self.scroll, 1)
 
             self.lb_counts = QLabel("Open an export (Background or Sweep) to edit its tiles.")
             self.lb_hover = QLabel("")
+            self.lb_hover.setObjectName("hint")
             st = QHBoxLayout()
             st.addWidget(self.lb_counts, 1)
             st.addWidget(self.lb_hover)
@@ -1392,7 +1461,7 @@ def build_window_classes():
             if self.palwin is not None:
                 self.palwin.sel = None
             self.refresh()
-            self.setWindowTitle(f"MD Background Tools · Tile editor · {doc.name}16.png")
+            self.setWindowTitle(f"VDP Studio · Tile editor · {doc.name}16.png")
 
         def save(self):
             if self.doc is None:
@@ -1615,8 +1684,10 @@ def build_window_classes():
         def update_title(self):
             if self.doc is not None:
                 star = " *" if self.doc.dirty else ""
-                self.setWindowTitle(f"MD Background Tools · Tile editor · "
+                self.setWindowTitle(f"VDP Studio · Tile editor · "
                                     f"{self.doc.name}16.png{star}")
+                self.lb_file.setText(f"{self.doc.name}16.png"
+                                     + (" · not saved yet" if self.doc.dirty else ""))
             self.update_buttons()
 
         def update_buttons(self):
@@ -1679,6 +1750,7 @@ def main():
     a = ap.parse_args()
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([sys.argv[0]])
+    app.setStyle("Fusion")
     EditorWindow = build_window_classes()
     w = EditorWindow(a.path)
     w.show()
